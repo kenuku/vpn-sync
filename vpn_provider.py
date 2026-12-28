@@ -263,7 +263,7 @@ class VPNProvider:
 
         # --- NexelVPN ---
         if "nexel" in self.name:
-            clicked_once = False
+            clicked = False
             for attempt in range(15):
                 key = self._extract_key()
                 if key:
@@ -271,19 +271,14 @@ class VPNProvider:
 
                 body = self._body_text()
 
-                if "Готовим ключ" in body or "Готовим" in body:
-                    log.info("Nexel: ждём генерацию ключа... (%d)", attempt + 1)
-                    self._page.wait_for_timeout(3000)
-                    continue
-
-                if not clicked_once and ("Получить 5 дней" in body or "КЛЮЧА ПОКА НЕТ" in body):
-                    clicked = self._js_click_text(["Получить 5 дней бесплатно", "Получить 5 дней", "Получить ключ"])
-                    if clicked:
-                        clicked_once = True
-                        self._page.wait_for_timeout(4000)
+                if not clicked and ("Получить 5 дней" in body or "КЛЮЧА ПОКА НЕТ" in body):
+                    res = self._js_click_text(["Получить 5 дней бесплатно", "Получить 5 дней", "Получить ключ"])
+                    if res:
+                        clicked = True
+                        self._page.wait_for_timeout(3000)
                         continue
 
-                self._js_click_text(["Показать ключ", "Скопировать ключ", "Показать ссылку", "Мои ключи", "Подписки"])
+                log.info("Nexel: ждём генерацию ключа... (%d)", attempt + 1)
                 self._page.wait_for_timeout(3000)
 
         # --- Chik-Chirik VPN ---
@@ -295,16 +290,21 @@ class VPNProvider:
             body = self._body_text()
             if "Попробовать бесплатно" in body:
                 self._js_click_text(["Попробовать бесплатно"])
-                self._page.wait_for_timeout(5000)
+                self._page.wait_for_timeout(4000)
 
                 key = self._extract_key()
                 if key:
                     return key
 
-                self._js_click_text(["Активировать", "Подтвердить", "Продолжить", "Получить"])
-                self._page.wait_for_timeout(4000)
+                for label in ["Активировать", "Подтвердить", "Продолжить", "Получить", "Начать", "Оформить"]:
+                    self._js_click_text([label])
+                self._page.wait_for_timeout(3000)
 
-            for label in ["Подписки", "Подключить VPN", "Настройки", "Мои ключи"]:
+                key = self._extract_key()
+                if key:
+                    return key
+
+            for label in ["Подписки", "Подключить VPN", "Мои ключи"]:
                 key = self._extract_key()
                 if key:
                     return key
@@ -316,7 +316,7 @@ class VPNProvider:
                     if key:
                         return key
 
-            self._js_click_text(["Скопировать ссылку", "Показать ссылку", "Скопировать", "Показать ключ"])
+            self._js_click_text(["Скопировать ссылку", "Показать ссылку", "Скопировать", "Показать ключ", "Получить ключ"])
             self._page.wait_for_timeout(4000)
 
         for _ in range(6):
