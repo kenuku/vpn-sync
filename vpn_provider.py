@@ -11,22 +11,21 @@ NET_HOOK = """
     window.fetch = async (...args) => {
         const res = await origFetch(...args);
         try {
-            res.clone().text().then(t => {
-                if (t && t.length < 500000) window.__captured.push(t);
-            }).catch(()=>{});
+            const t = await res.clone().text();
+            if (t && t.includes('sub.chik-chirikvpn.com')) window.__captured.push(t);
         } catch(e) {}
         return res;
     };
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function(method, url) {
-        this._url = url;
+    XMLHttpRequest.prototype.open = function(m, u) {
+        this._url = u;
         return origOpen.apply(this, arguments);
     };
     XMLHttpRequest.prototype.send = function() {
         this.addEventListener('load', function() {
             try {
-                if (this.responseText && this.responseText.length < 500000)
+                if (this.responseText && this.responseText.includes('sub.chik-chirikvpn.com'))
                     window.__captured.push(this.responseText);
             } catch(e) {}
         });
@@ -56,19 +55,6 @@ class VPNProvider:
         )
         ctx.add_init_script(NET_HOOK)
         self._page = ctx.new_page()
-
-    def _diagnose(self, stage: str):
-        try:
-            url = self._page.url
-        except Exception:
-            url = "?"
-        try:
-            text = self._page.locator("body").inner_text(timeout=3000)[:800].replace("\n", " | ")
-        except Exception:
-            text = ""
-        log.info("=== DIAG %s ===", stage)
-        log.info("URL: %s", url)
-        log.info("TEXT: %s", text)
 
     def _fill(self, selector: str, value: str):
         self._page.locator(selector).first.fill(value)
@@ -145,7 +131,6 @@ class VPNProvider:
         self._fill(self.sel["email"], email)
         self._click(self.sel["submit"])
         self._page.wait_for_timeout(3000)
-        self._diagnose("after_register")
 
     def confirm(self, code: str):
         self._page.wait_for_timeout(1500)
@@ -158,100 +143,20 @@ class VPNProvider:
             self._click(self.sel["code_submit"], timeout=5000)
 
         self._page.wait_for_timeout(5000)
-        self._diagnose("after_confirm")
-
-    def _is_good_key(self, val: str) -> bool:
-        val = val.strip()
-        if not val or len(val) < 15:
-            return False
-        low = val.lower()
-
-        if any(x in low for x in (
-            "github.com", "githubusercontent.com", "chatwood", "widget?website_token",
-            "telegram", "t.me/", "javascript:", "mailto:"
-        )):
-            return False
-        if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico|css|js|woff|woff2|ttf|zip)(\?|$)', low):
-            return False
-        if '/og/' in low:
-            return False
-
-        if "chik-chirikvpn.com" in low and "sub." in low:
-            return True
-
-        if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://", "wireguard://")):
-            return True
-
-        if re.search(r'https?://[^\s"\'<>]*(?:/sub|subscription|subscribe|/key|/token|/config|clash|v2ray)[^\s"\'<>]*', val, re.I):
-            return True
-        return False
-
-    def _scan_text_for_key(self, raw_text: str):
-        if not raw_text:
-            return None
-        text = raw_text.replace("\\/", "/")
-        patterns = [
-            r'(vless://[^\s"\'<>]+)',
-            r'(vmess://[^\s"\'<>]+)',
-            r'(trojan://[^\s"\'<>]+)',
-            r'(ss://[^\s"\'<>]+)',
-            r'(hy2://[^\s"\'<>]+)',
-            r'(tuic://[^\s"\'<>]+)',
-            r'(https?://sub\.[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]*chik-chirikvpn\.com[^\s"\'<>]*)',
-        ]
-        for pat in patterns:
-            for m in re.finditer(pat, text, re.I):
-                url = m.group(1).strip().strip('",\'')
-                if self._is_good_key(url):
-                    return url
-        return None
 
     def _extract_key(self):
-        # 1. Перехваченные сетевые ответы (самое надёжное)
+        # 1. Перехваченные сетевые ответы
         try:
-            captured = self._page.evaluate("() => window.__captured || []")
-            for item in captured:
-                if isinstance(item, str):
-                    key = self._scan_text_for_key(item)
-                    if key:
-                        return key
+            resp = self._page.evaluate("() => window.__captured || []")
+            for item in resp:
+                if isinstance(item, str) and "sub.chik-chirikvpn.com" in item:
+                    m = re.search(r'https?://sub\.chik-chirikvpn\.com[^\s"\'<>\\]+', item)
+                    if m:
+                        return m.group(0)
         except Exception:
             pass
 
-        # 2. Поля, ссылки, data-атрибуты и текстовые блоки
-        try:
-            candidates = self._page.evaluate("""() => {
-                const res = [];
-                document.querySelectorAll('input, textarea').forEach(el => {
-                    if (el.value && el.value.length > 10) res.push(el.value);
-                });
-                document.querySelectorAll('a[href]').forEach(el => {
-                    const h = el.getAttribute('href');
-                    if (h && h.length > 10) res.push(h);
-                });
-                document.querySelectorAll('[data-clipboard-text], [data-url], [data-link], [data-sub]').forEach(el => {
-                    const v = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url')
-                           || el.getAttribute('data-link') || el.getAttribute('data-sub');
-                    if (v) res.push(v);
-                });
-                document.querySelectorAll('pre, code, .subscription, .key, .link, div, span').forEach(el => {
-                    const t = (el.innerText || '').trim();
-                    if (t && t.length > 15 && t.length < 600) res.push(t);
-                });
-                return res;
-            }""")
-        except Exception:
-            candidates = []
-
-        for val in candidates:
-            if self._is_good_key(val):
-                return val.strip()
-            key = self._scan_text_for_key(val)
-            if key:
-                return key
-
-        # 3. Поиск рядом с надписью "Ссылка на подписку"
+        # 2. Ищем блок "Ссылка на подписку" в DOM
         try:
             sub_val = self._page.evaluate("""() => {
                 const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -259,32 +164,41 @@ class VPNProvider:
                 while ((node = walker.nextNode())) {
                     if ((node.nodeValue || '').includes('Ссылка на подписку')) {
                         let el = node.parentElement;
-                        for (let i = 0; i < 5 && el; i++) {
+                        for (let i = 0; i < 6 && el; i++) {
                             const inp = el.querySelector('input, textarea');
-                            if (inp && inp.value && inp.value.length > 10) return inp.value;
+                            if (inp && inp.value && inp.value.includes('sub.chik-chirikvpn.com')) return inp.value;
                             const a = el.querySelector('a[href]');
-                            if (a && a.href && a.href.length > 10) return a.href;
+                            if (a && a.href && a.href.includes('sub.chik-chirikvpn.com')) return a.href;
                             const txt = (el.innerText || '').match(/https?:\\/\\/[^\\s]+/);
-                            if (txt) return txt[0];
+                            if (txt && txt[0].includes('sub.chik-chirikvpn.com')) return txt[0];
                             el = el.parentElement;
                         }
                     }
                 }
+                const all = Array.from(document.querySelectorAll('*'));
+                for (const el of all) {
+                    if (el.innerText && el.innerText.includes('sub.chik-chirikvpn.com')) {
+                        const m = el.innerText.match(/https?:\\/\\/[^\\s]+/);
+                        if (m) return m[0];
+                    }
+                    if (el.value && el.value.includes('sub.chik-chirikvpn.com')) return el.value;
+                    if (el.href && el.href.includes('sub.chik-chirikvpn.com')) return el.href;
+                }
                 return null;
             }""")
-            if sub_val and self._is_good_key(sub_val):
-                return sub_val.strip()
+            if sub_val:
+                return sub_val.strip().strip('",\'')
         except Exception:
             pass
 
-        # 4. HTML страницы целиком
+        # 3. Поиск в HTML
         try:
             body_html = self._page.locator("body").inner_html()
+            m = re.search(r'https?://sub\.chik-chirikvpn\.com[^\s"\'<>\\]+', body_html)
+            if m:
+                return m.group(0)
         except Exception:
-            body_html = self._page.content()
-        key = self._scan_text_for_key(body_html)
-        if key:
-            return key
+            pass
 
         return None
 
@@ -307,24 +221,13 @@ class VPNProvider:
                 self._js_click_text(["Попробовать бесплатно"])
                 self._page.wait_for_timeout(4000)
 
-            # Ждём появления ключа или сетевого ответа
-            for attempt in range(12):
+            for attempt in range(15):
                 key = self._extract_key()
                 if key:
                     return key
-
-                # На всякий случай — если ушли на инструкции, возвращаемся в кабинет
-                if "section=instructions" in self._page.url:
-                    try:
-                        self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
-                        self._page.wait_for_timeout(3000)
-                    except Exception:
-                        pass
-
-                log.info("Chik: ждём ссылку на подписку... (%d)", attempt + 1)
+                log.info("Chik: ждём ссылку... (%d)", attempt + 1)
                 self._page.wait_for_timeout(3000)
 
-            # В конце пробуем ещё раз перезагрузить кабинет и вытащить ключ
             try:
                 self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
                 self._page.wait_for_timeout(4000)
@@ -334,7 +237,6 @@ class VPNProvider:
             except Exception:
                 pass
 
-        self._diagnose("get_subscription_failed")
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
             f.write(self._page.content())
         raise RuntimeError("Ключ подписки не найден. См. debug_*_cabinet.html")
