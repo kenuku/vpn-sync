@@ -4,6 +4,37 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
+NET_HOOK = """
+(() => {
+    window.__captured = [];
+    const origFetch = window.fetch;
+    window.fetch = async (...args) => {
+        const res = await origFetch(...args);
+        try {
+            res.clone().text().then(t => {
+                if (t && t.length < 500000) window.__captured.push(t);
+            }).catch(()=>{});
+        } catch(e) {}
+        return res;
+    };
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+        this._url = url;
+        return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+        this.addEventListener('load', function() {
+            try {
+                if (this.responseText && this.responseText.length < 500000)
+                    window.__captured.push(this.responseText);
+            } catch(e) {}
+        });
+        return origSend.apply(this, arguments);
+    };
+})();
+"""
+
 
 class VPNProvider:
     def __init__(self, cfg: dict, headless=True):
@@ -23,6 +54,7 @@ class VPNProvider:
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36")
         )
+        ctx.add_init_script(NET_HOOK)
         self._page = ctx.new_page()
 
     def _diagnose(self, stage: str):
@@ -176,6 +208,18 @@ class VPNProvider:
         return None
 
     def _extract_key(self):
+        # 1. Перехваченные сетевые ответы (самое надёжное)
+        try:
+            captured = self._page.evaluate("() => window.__captured || []")
+            for item in captured:
+                if isinstance(item, str):
+                    key = self._scan_text_for_key(item)
+                    if key:
+                        return key
+        except Exception:
+            pass
+
+        # 2. Поля, ссылки, data-атрибуты и текстовые блоки
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -207,6 +251,7 @@ class VPNProvider:
             if key:
                 return key
 
+        # 3. Поиск рядом с надписью "Ссылка на подписку"
         try:
             sub_val = self._page.evaluate("""() => {
                 const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -232,6 +277,7 @@ class VPNProvider:
         except Exception:
             pass
 
+        # 4. HTML страницы целиком
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -252,24 +298,22 @@ class VPNProvider:
         self._page.wait_for_timeout(3000)
 
         if "chik" in self.name:
-            # 1. Пробуем забрать ключ сразу (он может уже быть на странице)
             key = self._extract_key()
             if key:
                 return key
 
             body = self._body_text()
             if "Попробовать бесплатно" in body:
-                # Нажимаем "Попробовать бесплатно" — но НЕ "Подключить VPN", чтобы не уйти на инструкции
                 self._js_click_text(["Попробовать бесплатно"])
                 self._page.wait_for_timeout(4000)
 
-            # 2. Ждём появления ключа прямо на главной кабинета
-            for attempt in range(10):
+            # Ждём появления ключа или сетевого ответа
+            for attempt in range(12):
                 key = self._extract_key()
                 if key:
                     return key
 
-                # Если вдруг ушли на страницу инструкций — возвращаемся в кабинет
+                # На всякий случай — если ушли на инструкции, возвращаемся в кабинет
                 if "section=instructions" in self._page.url:
                     try:
                         self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
@@ -279,6 +323,16 @@ class VPNProvider:
 
                 log.info("Chik: ждём ссылку на подписку... (%d)", attempt + 1)
                 self._page.wait_for_timeout(3000)
+
+            # В конце пробуем ещё раз перезагрузить кабинет и вытащить ключ
+            try:
+                self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
+                self._page.wait_for_timeout(4000)
+                key = self._extract_key()
+                if key:
+                    return key
+            except Exception:
+                pass
 
         self._diagnose("get_subscription_failed")
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
