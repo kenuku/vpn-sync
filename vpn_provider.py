@@ -105,22 +105,21 @@ class VPNProvider:
             return None
         s = raw.replace("\\/", "/")
         s = html.unescape(s)
-        s = re.sub(r'<[^>]+>', '', s)
         s_ns = re.sub(r'\s+', '', s)
-        for candidate in (s, s_ns):
-            m = SUB_RE.search(candidate)
+        s_stripped = re.sub(r'<[^>]+>', '', s)
+        s_stripped_ns = re.sub(r'\s+', '', s_stripped)
+        for cand in (s, s_ns, s_stripped, s_stripped_ns):
+            m = SUB_RE.search(cand)
             if m:
                 return m.group(0)
         return None
 
     def _extract_key(self):
-        # 1. Перехваченные ответы сети
         for item in self._captured:
             key = self._clean_and_find(item)
             if key:
                 return key
 
-        # 2. Всё содержимое страницы через JS
         try:
             items = self._page.evaluate("""() => {
                 const arr = [];
@@ -130,6 +129,11 @@ class VPNProvider:
                 document.querySelectorAll('a[href]').forEach(el => {
                     const h = el.getAttribute('href');
                     if (h) arr.push(h);
+                });
+                document.querySelectorAll('[data-clipboard-text], [data-url], [data-link], [data-sub]').forEach(el => {
+                    const v = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url')
+                           || el.getAttribute('data-link') || el.getAttribute('data-sub');
+                    if (v) arr.push(v);
                 });
                 if (document.body) arr.push(document.body.innerText || '');
                 if (document.documentElement) arr.push(document.documentElement.innerHTML || '');
@@ -142,31 +146,8 @@ class VPNProvider:
         except Exception as e:
             log.info("JS extract error: %s", e)
 
-        # 3. Полный HTML через Python
         try:
             key = self._clean_and_find(self._page.content())
-            if key:
-                return key
-        except Exception:
-            pass
-
-        # 4. Пробуем нажать кнопку копирования рядом и прочитать буфер обмена
-        try:
-            self._page.evaluate("""() => {
-                const els = Array.from(document.querySelectorAll('*'));
-                const lab = els.find(el => (el.innerText || '').trim() === 'Ссылка на подписку');
-                if (lab) {
-                    let p = lab.parentElement;
-                    for (let i = 0; i < 5 && p; i++) {
-                        const btns = p.querySelectorAll('button, a, [role=button]');
-                        if (btns.length > 0) { btns[btns.length - 1].click(); break; }
-                        p = p.parentElement;
-                    }
-                }
-            }""")
-            self._page.wait_for_timeout(1000)
-            clip = self._page.evaluate("async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }")
-            key = self._clean_and_find(clip)
             if key:
                 return key
         except Exception:
@@ -177,38 +158,47 @@ class VPNProvider:
     def _has_active_tariff(self) -> bool:
         try:
             txt = self._page.locator("body").inner_text(timeout=3000)
-            return ("дня осталось" in txt) or ("Действует до" in txt) or ("Ссылка на подписку" in txt)
+            return ("дня осталось" in txt) or ("Действует до" in txt)
         except Exception:
             return False
 
-    def _activate_trial(self):
-        for _ in range(3):
-            try:
-                btn = self._page.get_by_text("Попробовать бесплатно", exact=False).first
-                if btn.is_visible(timeout=3000):
-                    btn.click(timeout=5000)
-                    log.info("Нажата кнопка «Попробовать бесплатно» (locator)")
-                    self._page.wait_for_timeout(5000)
-                    if self._extract_key() or self._has_active_tariff():
-                        return True
-            except Exception:
-                pass
+    def _js_click_trial(self):
+        try:
+            clicked = self._page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
+                const el = els.find(e => {
+                    const r = e.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) return false;
+                    const t = (e.innerText || '').toLowerCase();
+                    return t.includes('попробовать бесплатно');
+                });
+                if (el) {
+                    el.scrollIntoView({block: 'center'});
+                    el.click();
+                    return (el.innerText || '').trim().slice(0, 60);
+                }
+                return null;
+            }""")
+            if clicked:
+                log.info("JS clicked: %s", clicked.replace("\n", " / "))
+            return clicked
+        except Exception as e:
+            log.info("JS click error: %s", e)
+            return None
 
+    def _activate_trial(self):
+        for attempt in range(1, 5):
+            self._js_click_trial()
+            # Ждём активации тарифа или появления ссылки до 12 секунд
+            for _ in range(6):
+                self._page.wait_for_timeout(2000)
+                if self._extract_key() or self._has_active_tariff():
+                    return True
             try:
-                clicked = self._page.evaluate("""() => {
-                    const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
-                    const el = els.find(e => (e.innerText || '').toLowerCase().includes('попробовать бесплатно'));
-                    if (el) { el.click(); return true; }
-                    return false;
-                }""")
-                if clicked:
-                    log.info("Нажата кнопка «Попробовать бесплатно» (JS)")
-                    self._page.wait_for_timeout(5000)
-                    if self._extract_key() or self._has_active_tariff():
-                        return True
+                txt = self._page.locator("body").inner_text(timeout=3000)
+                log.info("Текст после клика (%d): %s", attempt, txt[-300:].replace("\n", " | "))
             except Exception:
                 pass
-            self._page.wait_for_timeout(3000)
         return False
 
     def get_subscription(self) -> str:
@@ -222,21 +212,22 @@ class VPNProvider:
             if not self._has_active_tariff():
                 self._activate_trial()
 
-            for attempt in range(12):
+            for attempt in range(15):
                 key = self._extract_key()
                 if key:
                     return key
 
-                # Перезагрузка кабинета на 3-й и 7-й попытке, если ссылки всё ещё нет
-                if attempt in (2, 6):
+                # Если тариф так и не активировался — пробуем ещё раз нажать кнопку
+                if attempt in (3, 7) and not self._has_active_tariff():
+                    self._activate_trial()
+
+                # Если тариф активен, а ссылки всё нет — один раз перезагружаем кабинет
+                if attempt == 10 and self._has_active_tariff():
                     try:
                         log.info("Chik: перезагружаем кабинет...")
                         self._page.goto("https://chik-chirikvpn.com/cabinet",
                                         wait_until="domcontentloaded", timeout=30000)
                         self._page.wait_for_timeout(4000)
-                        key = self._extract_key()
-                        if key:
-                            return key
                     except Exception:
                         pass
 
