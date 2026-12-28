@@ -11,6 +11,20 @@ from vpn_provider import VPNProvider
 log = logging.getLogger(__name__)
 
 
+def is_valid_key(val: str) -> bool:
+    val = (val or "").strip()
+    if not val or len(val) < 15:
+        return False
+    low = val.lower()
+    if any(x in low for x in ("chatwood", "widget?website_token")):
+        return False
+    if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://")):
+        return True
+    if ("/sub" in low or "subscription" in low or "clash" in low) and low.startswith("http"):
+        return True
+    return False
+
+
 def last_commit_date(path: str):
     if not os.path.exists(path):
         return None
@@ -26,6 +40,13 @@ def last_commit_date(path: str):
 
 def needs_refresh(name: str, interval_days: int) -> bool:
     path = f"{KEYS_DIR}/{name}.txt"
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            existing = f.read().strip()
+        if not is_valid_key(existing):
+            log.info("%s: файл есть, но ключ некорректный — обновляем", name)
+            return True
+
     last = last_commit_date(path)
     if last is None:
         log.info("%s: файла нет, обновляем", name)
@@ -48,7 +69,7 @@ def refresh_provider(name: str, cfg: dict) -> bool:
         log.info("  Код: %s", code)
         vpn.confirm(code)
         sub_url = vpn.get_subscription()
-        log.info("  Ключ: %s", sub_url[:60] + "...")
+        log.info("  Ключ: %s", sub_url[:80] + "...")
 
         os.makedirs(KEYS_DIR, exist_ok=True)
         with open(f"{KEYS_DIR}/{name}.txt", "w", encoding="utf-8") as f:
@@ -68,11 +89,13 @@ def merge_subscriptions():
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if line:
+                if is_valid_key(line):
                     keys.append(line)
+                elif line:
+                    log.warning("Пропущен некорректный ключ из %s: %s", path, line[:60])
 
     if not keys:
-        log.warning("Нет ключей для объединения")
+        log.warning("Нет валидных ключей для объединения")
         return False
 
     content = "\n".join(keys)
