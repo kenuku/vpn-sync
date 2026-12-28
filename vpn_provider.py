@@ -29,7 +29,6 @@ class VPNProvider:
         try:
             self._page.locator(selector).first.click(timeout=timeout)
         except Exception:
-            # Если кнопки нет, форма может отправляться автоматически по нажатию Enter
             self._page.keyboard.press("Enter")
 
     def register(self, email: str):
@@ -48,22 +47,53 @@ class VPNProvider:
         self._page.wait_for_timeout(5000)
 
     def get_subscription(self) -> str:
-        # Ждём, пока кабинет прогрузится
         self._page.wait_for_timeout(3000)
-        html = self._page.content()
+
+        # 1. Сначала смотрим значения полей ввода и ссылки на странице (тело, без картинок)
+        try:
+            candidates = self._page.evaluate("""() => {
+                const res = [];
+                document.querySelectorAll('input, textarea').forEach(el => {
+                    if (el.value && el.value.length > 15) res.push(el.value);
+                });
+                document.querySelectorAll('a[href]').forEach(el => {
+                    const h = el.getAttribute('href');
+                    if (h && h.length > 15) res.push(h);
+                });
+                return res;
+            }""")
+            for val in candidates:
+                if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://")):
+                    return val.strip()
+                if re.search(r'https?://[^\s"\'<>]+(?:/sub/|/subscription|subscribe|/key/|token=)', val):
+                    return val.strip()
+        except Exception:
+            pass
+
+        # 2. Если в полях/ссылках нет — ищем в тексте самой страницы (без <head> и без картинок)
+        try:
+            body_html = self._page.locator("body").inner_html()
+        except Exception:
+            body_html = self._page.content()
+
         patterns = [
             r'(vless://[^\s"\'<>]+)',
             r'(vmess://[^\s"\'<>]+)',
             r'(trojan://[^\s"\'<>]+)',
             r'(ss://[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]+(?:sub|subscription|key|nexel|chik)[^\s"\'<>]*)',
+            r'(https?://[^\s"\'<>]+(?:/sub/|/subscription|subscribe|/key/|token=)[^\s"\'<>]*)',
         ]
         for pat in patterns:
-            m = re.search(pat, html)
-            if m:
-                return m.group(1).strip()
+            for m in re.finditer(pat, body_html):
+                url = m.group(1).strip()
+                if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico)(\?|$)', url, re.I):
+                    continue
+                if '/og/' in url:
+                    continue
+                return url
+
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
-            f.write(html)
+            f.write(self._page.content())
         raise RuntimeError("Ключ подписки не найден. См. debug_*_cabinet.html")
 
     def close(self):
