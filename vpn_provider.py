@@ -4,6 +4,37 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
+NET_HOOK = """
+(() => {
+    window.__captured = [];
+    const origFetch = window.fetch;
+    window.fetch = async (...args) => {
+        const res = await origFetch(...args);
+        try {
+            res.clone().text().then(t => {
+                if (t && t.length < 200000) window.__captured.push(t);
+            }).catch(()=>{});
+        } catch(e) {}
+        return res;
+    };
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+        this._url = url;
+        return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+        this.addEventListener('load', function() {
+            try {
+                if (this.responseText && this.responseText.length < 200000)
+                    window.__captured.push(this.responseText);
+            } catch(e) {}
+        });
+        return origSend.apply(this, arguments);
+    };
+})();
+"""
+
 
 class VPNProvider:
     def __init__(self, cfg: dict, headless=True):
@@ -23,6 +54,7 @@ class VPNProvider:
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36")
         )
+        ctx.add_init_script(NET_HOOK)
         self._page = ctx.new_page()
 
     def _diagnose(self, stage: str):
@@ -38,19 +70,12 @@ class VPNProvider:
         except Exception:
             inputs = []
         try:
-            buttons = self._page.evaluate("""() => Array.from(document.querySelectorAll('button, a, [role=button]')).map(el => ({
-                text: (el.innerText || '').trim().slice(0, 60), tag: el.tagName
-            })).slice(0, 30)""")
-        except Exception:
-            buttons = []
-        try:
-            text = self._page.locator("body").inner_text(timeout=3000)[:900].replace("\n", " | ")
+            text = self._page.locator("body").inner_text(timeout=3000)[:700].replace("\n", " | ")
         except Exception:
             text = ""
         log.info("=== DIAG %s ===", stage)
         log.info("URL: %s", url)
         log.info("INPUTS: %s", inputs)
-        log.info("BUTTONS: %s", buttons)
         log.info("TEXT: %s", text)
 
     def _fill(self, selector: str, value: str):
@@ -91,11 +116,20 @@ class VPNProvider:
             self._page.keyboard.press("Enter")
 
     def _js_click_text(self, texts):
-        """Надёжный клик через JS по кнопке/ссылке с нужным текстом."""
+        """Безопасный клик через JS: короткие слова только по точному совпадению."""
         script = """(texts) => {
             const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
             for (const t of texts) {
-                const el = els.find(e => (e.innerText || '').toLowerCase().includes(t.toLowerCase()));
+                const needle = t.toLowerCase().trim();
+                const el = els.find(e => {
+                    if (e.disabled) return false;
+                    const r = e.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) return false;
+                    const txt = (e.innerText || '').toLowerCase().trim();
+                    if (!txt) return false;
+                    if (needle.length <= 3) return txt === needle;
+                    return txt.includes(needle);
+                });
                 if (el) {
                     el.scrollIntoView({block: 'center'});
                     el.click();
@@ -107,7 +141,7 @@ class VPNProvider:
         try:
             clicked = self._page.evaluate(script, texts)
             if clicked:
-                log.info("JS clicked: %s", clicked)
+                log.info("JS clicked: %s", clicked.replace("\n", " / "))
             return clicked
         except Exception as e:
             log.info("JS click error: %s", e)
@@ -135,8 +169,56 @@ class VPNProvider:
         self._page.wait_for_timeout(5000)
         self._diagnose("after_confirm")
 
+    def _is_good_key(self, val: str) -> bool:
+        val = val.strip()
+        if not val or len(val) < 15:
+            return False
+        low = val.lower()
+        if any(x in low for x in ("chatwood", "widget?website_token", "telegram", "javascript:", "mailto:")):
+            return False
+        if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico|css|js|woff|woff2|ttf)(\?|$)', low):
+            return False
+        if '/og/' in low:
+            return False
+        if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://", "wireguard://")):
+            return True
+        if re.search(r'https?://[^\s"\'<>]+(?:/sub/|/subscription|/subscribe|/api/sub|/link/|/key/|/token=|/connect/|clash|v2ray|outline|wireguard|wg=|config/)[^\s"\'<>]*', val, re.I):
+            return True
+        return False
+
+    def _scan_text_for_key(self, raw_text: str):
+        if not raw_text:
+            return None
+        text = raw_text.replace("\\/", "/")
+        patterns = [
+            r'(vless://[^\s"\'<>]+)',
+            r'(vmess://[^\s"\'<>]+)',
+            r'(trojan://[^\s"\'<>]+)',
+            r'(ss://[^\s"\'<>]+)',
+            r'(hy2://[^\s"\'<>]+)',
+            r'(tuic://[^\s"\'<>]+)',
+            r'(https?://[^\s"\'<>]+(?:/sub/|/subscription|/subscribe|/api/sub|/link/|/key/|/token=|/connect/|clash|v2ray|outline|wireguard|wg=|config/)[^\s"\'<>]*)',
+        ]
+        for pat in patterns:
+            for m in re.finditer(pat, text, re.I):
+                url = m.group(1).strip().strip('",\'')
+                if self._is_good_key(url):
+                    return url
+        return None
+
     def _extract_key(self):
-        # 1. Поля, ссылки, data-атрибуты, code/pre
+        # 1. Перехваченные сетевые ответы (самый надёжный способ)
+        try:
+            captured = self._page.evaluate("() => window.__captured || []")
+            for item in captured:
+                if isinstance(item, str):
+                    key = self._scan_text_for_key(item)
+                    if key:
+                        return key
+        except Exception:
+            pass
+
+        # 2. Поля, ссылки, data-атрибуты, pre/code
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -161,96 +243,97 @@ class VPNProvider:
             candidates = []
 
         for val in candidates:
-            val = val.strip()
-            if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://")):
-                return val
-            if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico|css|js)(\?|$)', val, re.I):
-                continue
-            if '/og/' in val:
-                continue
-            if re.search(r'https?://[^\s"\'<>]+', val):
-                if re.search(r'(sub|key|token|config|clash|vless|vmess|trojan|chatwood|nexelvpn)', val, re.I):
-                    return val
+            if self._is_good_key(val):
+                return val.strip()
 
-        # 2. Поиск в HTML body
+        # 3. HTML страницы
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
             body_html = self._page.content()
-
-        patterns = [
-            r'(vless://[^\s"\'<>]+)',
-            r'(vmess://[^\s"\'<>]+)',
-            r'(trojan://[^\s"\'<>]+)',
-            r'(ss://[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]+(?:sub|subscription|key|token|config|clash|chatwood)[^\s"\'<>]*)',
-        ]
-        for pat in patterns:
-            for m in re.finditer(pat, body_html, re.I):
-                url = m.group(1).strip()
-                if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico|css|js)(\?|$)', url, re.I):
-                    continue
-                if '/og/' in url:
-                    continue
-                return url
+        key = self._scan_text_for_key(body_html)
+        if key:
+            return key
         return None
+
+    def _body_text(self) -> str:
+        try:
+            return self._page.locator("body").inner_text(timeout=3000)
+        except Exception:
+            return ""
 
     def get_subscription(self) -> str:
         self._page.wait_for_timeout(3000)
 
-        for step in range(8):
+        # --- NexelVPN ---
+        if "nexel" in self.name:
+            clicked_once = False
+            for attempt in range(15):
+                key = self._extract_key()
+                if key:
+                    return key
+
+                body = self._body_text()
+
+                # Если кнопка в состоянии "Готовим ключ" — просто ждём, не жмём и не перезагружаем
+                if "Готовим ключ" in body or "Готовим" in body:
+                    log.info("Nexel: ждём генерацию ключа... (%d)", attempt + 1)
+                    self._page.wait_for_timeout(3000)
+                    continue
+
+                if not clicked_once and ("Получить 5 дней" in body or "КЛЮЧА ПОКА НЕТ" in body):
+                    clicked = self._js_click_text(["Получить 5 дней бесплатно", "Получить 5 дней", "Получить ключ"])
+                    if clicked:
+                        clicked_once = True
+                        self._page.wait_for_timeout(4000)
+                        continue
+
+                # Если ключ уже появился, могли быть кнопки «Показать / Скопировать»
+                self._js_click_text(["Показать ключ", "Скопировать ключ", "Показать ссылку"])
+                self._page.wait_for_timeout(3000)
+
+        # --- Chik-Chirik VPN ---
+        elif "chik" in self.name:
             key = self._extract_key()
             if key:
                 return key
 
-            try:
-                body_text = self._page.locator("body").inner_text(timeout=3000)
-            except Exception:
-                body_text = ""
+            body = self._body_text()
+            if "Попробовать бесплатно" in body:
+                self._js_click_text(["Попробовать бесплатно"])
+                self._page.wait_for_timeout(5000)
 
-            clicked = None
-            # NexelVPN: кнопка получения пробного ключа
-            if "Получить 5 дней" in body_text or "Готовим ключ" in body_text or "КЛЮЧА ПОКА НЕТ" in body_text:
-                clicked = self._js_click_text([
-                    "Получить 5 дней бесплатно",
-                    "Получить 5 дней",
-                    "Готовим ключ",
-                    "Получить ключ",
-                ])
+                key = self._extract_key()
+                if key:
+                    return key
 
-            # Chik-Chirik VPN: активация бесплатного тарифа
-            if not clicked and "Попробовать бесплатно" in body_text:
-                clicked = self._js_click_text([
-                    "Попробовать бесплатно",
-                    "Активировать",
-                    "Подключить VPN",
-                ])
+                # Если открылось модальное окно подтверждения
+                self._js_click_text(["Активировать", "Подтвердить", "Продолжить", "Получить"])
+                self._page.wait_for_timeout(4000)
 
-            # Возможные подтверждения в модальных окнах
-            if not clicked:
-                clicked = self._js_click_text([
-                    "Подтвердить",
-                    "Активировать",
-                    "Продолжить",
-                    "Да",
-                ])
+            # Если ключа всё ещё нет — заходим в разделы «Подписки» / «Подключить VPN» / «Настройки»
+            for label in ["Подписки", "Подключить VPN", "Настройки"]:
+                key = self._extract_key()
+                if key:
+                    return key
+                body = self._body_text()
+                if label in body:
+                    self._js_click_text([label])
+                    self._page.wait_for_timeout(4000)
+                    key = self._extract_key()
+                    if key:
+                        return key
 
-            self._page.wait_for_timeout(4000 if clicked else 2000)
+            # Иногда на странице подписки есть кнопка «Скопировать / Показать»
+            self._js_click_text(["Скопировать ссылку", "Показать ссылку", "Скопировать", "Показать ключ"])
+            self._page.wait_for_timeout(4000)
 
-            # После активации тарифа может понадобиться перезагрузка кабинета
-            try:
-                if "cabinet" in self._page.url:
-                    self._page.reload(wait_until="domcontentloaded", timeout=30000)
-                    self._page.wait_for_timeout(2500)
-            except Exception:
-                pass
-
-            if step in (1, 3):
-                self._diagnose(f"after_click_step_{step}")
-
-        key = self._extract_key()
-        if key:
-            return key
+        # --- Общий цикл ожидания/проверки ---
+        for _ in range(6):
+            key = self._extract_key()
+            if key:
+                return key
+            self._page.wait_for_timeout(3000)
 
         self._diagnose("get_subscription_failed")
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
