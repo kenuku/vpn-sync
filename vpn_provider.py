@@ -1,4 +1,5 @@
 import re
+import html
 import logging
 from playwright.sync_api import sync_playwright
 
@@ -16,6 +17,7 @@ class VPNProvider:
         self._pw = None
         self._browser = None
         self._page = None
+        self._captured = []
 
     def _start(self):
         self._pw = sync_playwright().start()
@@ -25,7 +27,21 @@ class VPNProvider:
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36")
         )
+        try:
+            ctx.grant_permissions(["clipboard-read", "clipboard-write"])
+        except Exception:
+            pass
         self._page = ctx.new_page()
+        self._page.on("response", self._on_response)
+
+    def _on_response(self, response):
+        try:
+            if "chik-chirikvpn.com" in response.url:
+                txt = response.text()
+                if txt and "sub.chik-chirikvpn.com" in txt:
+                    self._captured.append(txt)
+        except Exception:
+            pass
 
     def _fill(self, selector: str, value: str):
         self._page.locator(selector).first.fill(value)
@@ -84,40 +100,75 @@ class VPNProvider:
 
         self._page.wait_for_timeout(5000)
 
-    def _extract_key(self):
-        # 1. Быстрый поиск через JS без циклов по innerText всех узлов
-        try:
-            found = self._page.evaluate("""() => {
-                // поля ввода и ссылки
-                for (const el of document.querySelectorAll('input, textarea')) {
-                    if (el.value && el.value.includes('sub.chik-chirikvpn.com')) return el.value;
-                }
-                for (const el of document.querySelectorAll('a[href]')) {
-                    const h = el.getAttribute('href') || '';
-                    if (h.includes('sub.chik-chirikvpn.com')) return h;
-                }
-                // весь видимый текст страницы одним вызовом
-                const txt = document.body ? (document.body.innerText || '') : '';
-                const m1 = txt.match(/https?:\\/\\/sub\\.chik-chirikvpn\\.com\\/[A-Za-z0-9_\\-]+/);
-                if (m1) return m1[0];
+    def _clean_and_find(self, raw: str):
+        if not raw:
+            return None
+        s = raw.replace("\\/", "/")
+        s = html.unescape(s)
+        s = re.sub(r'<[^>]+>', '', s)
+        s_ns = re.sub(r'\s+', '', s)
+        for candidate in (s, s_ns):
+            m = SUB_RE.search(candidate)
+            if m:
+                return m.group(0)
+        return None
 
-                // атрибуты data-* и html
-                const html = document.documentElement ? document.documentElement.innerHTML : '';
-                const m2 = html.replace(/\\\\\\//g, '/').match(/https?:\\/\\/sub\\.chik-chirikvpn\\.com\\/[A-Za-z0-9_\\-]+/);
-                if (m2) return m2[0];
-                return null;
+    def _extract_key(self):
+        # 1. Перехваченные ответы сети
+        for item in self._captured:
+            key = self._clean_and_find(item)
+            if key:
+                return key
+
+        # 2. Всё содержимое страницы через JS
+        try:
+            items = self._page.evaluate("""() => {
+                const arr = [];
+                document.querySelectorAll('input, textarea').forEach(el => {
+                    if (el.value) arr.push(el.value);
+                });
+                document.querySelectorAll('a[href]').forEach(el => {
+                    const h = el.getAttribute('href');
+                    if (h) arr.push(h);
+                });
+                if (document.body) arr.push(document.body.innerText || '');
+                if (document.documentElement) arr.push(document.documentElement.innerHTML || '');
+                return arr;
             }""")
-            if found:
-                return found.strip()
+            for item in items:
+                key = self._clean_and_find(item)
+                if key:
+                    return key
         except Exception as e:
             log.info("JS extract error: %s", e)
 
-        # 2. Резервный поиск через Python по HTML
+        # 3. Полный HTML через Python
         try:
-            html = self._page.content().replace("\\/", "/")
-            m = SUB_RE.search(html)
-            if m:
-                return m.group(0)
+            key = self._clean_and_find(self._page.content())
+            if key:
+                return key
+        except Exception:
+            pass
+
+        # 4. Пробуем нажать кнопку копирования рядом и прочитать буфер обмена
+        try:
+            self._page.evaluate("""() => {
+                const els = Array.from(document.querySelectorAll('*'));
+                const lab = els.find(el => (el.innerText || '').trim() === 'Ссылка на подписку');
+                if (lab) {
+                    let p = lab.parentElement;
+                    for (let i = 0; i < 5 && p; i++) {
+                        const btns = p.querySelectorAll('button, a, [role=button]');
+                        if (btns.length > 0) { btns[btns.length - 1].click(); break; }
+                        p = p.parentElement;
+                    }
+                }
+            }""")
+            self._page.wait_for_timeout(1000)
+            clip = self._page.evaluate("async () => { try { return await navigator.clipboard.readText(); } catch(e) { return ''; } }")
+            key = self._clean_and_find(clip)
+            if key:
+                return key
         except Exception:
             pass
 
@@ -126,12 +177,11 @@ class VPNProvider:
     def _has_active_tariff(self) -> bool:
         try:
             txt = self._page.locator("body").inner_text(timeout=3000)
-            return ("дня осталось" in txt) or ("Действует до" in txt) or ("Попробовать бесплатно" not in txt and "Ссылка на подписку" in txt)
+            return ("дня осталось" in txt) or ("Действует до" in txt) or ("Ссылка на подписку" in txt)
         except Exception:
             return False
 
     def _activate_trial(self):
-        # Пробуем нажать «Попробовать бесплатно» обычным способом Playwright, с запасным JS-кликом
         for _ in range(3):
             try:
                 btn = self._page.get_by_text("Попробовать бесплатно", exact=False).first
@@ -139,7 +189,7 @@ class VPNProvider:
                     btn.click(timeout=5000)
                     log.info("Нажата кнопка «Попробовать бесплатно» (locator)")
                     self._page.wait_for_timeout(5000)
-                    if self._has_active_tariff() or self._extract_key():
+                    if self._extract_key() or self._has_active_tariff():
                         return True
             except Exception:
                 pass
@@ -154,11 +204,10 @@ class VPNProvider:
                 if clicked:
                     log.info("Нажата кнопка «Попробовать бесплатно» (JS)")
                     self._page.wait_for_timeout(5000)
-                    if self._has_active_tariff() or self._extract_key():
+                    if self._extract_key() or self._has_active_tariff():
                         return True
             except Exception:
                 pass
-
             self._page.wait_for_timeout(3000)
         return False
 
@@ -170,22 +219,29 @@ class VPNProvider:
             if key:
                 return key
 
-            # Если пробный тариф ещё не активирован — жмём кнопку
             if not self._has_active_tariff():
                 self._activate_trial()
 
-            # Ждём появления ссылки в кабинете
             for attempt in range(12):
                 key = self._extract_key()
                 if key:
                     return key
 
+                # Перезагрузка кабинета на 3-й и 7-й попытке, если ссылки всё ещё нет
+                if attempt in (2, 6):
+                    try:
+                        log.info("Chik: перезагружаем кабинет...")
+                        self._page.goto("https://chik-chirikvpn.com/cabinet",
+                                        wait_until="domcontentloaded", timeout=30000)
+                        self._page.wait_for_timeout(4000)
+                        key = self._extract_key()
+                        if key:
+                            return key
+                    except Exception:
+                        pass
+
                 log.info("Chik: ждём ссылку... (%d)", attempt + 1)
                 self._page.wait_for_timeout(3000)
-
-                # Если тариф так и не активировался — пробуем нажать кнопку ещё раз
-                if attempt in (4, 8) and not self._has_active_tariff():
-                    self._activate_trial()
 
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
             f.write(self._page.content())
