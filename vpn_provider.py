@@ -116,7 +116,6 @@ class VPNProvider:
             self._page.keyboard.press("Enter")
 
     def _js_click_text(self, texts):
-        """Безопасный клик через JS: короткие слова только по точному совпадению."""
         script = """(texts) => {
             const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
             for (const t of texts) {
@@ -207,7 +206,6 @@ class VPNProvider:
         return None
 
     def _extract_key(self):
-        # 1. Перехваченные сетевые ответы (самый надёжный способ)
         try:
             captured = self._page.evaluate("() => window.__captured || []")
             for item in captured:
@@ -218,7 +216,6 @@ class VPNProvider:
         except Exception:
             pass
 
-        # 2. Поля, ссылки, data-атрибуты, pre/code
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -246,7 +243,6 @@ class VPNProvider:
             if self._is_good_key(val):
                 return val.strip()
 
-        # 3. HTML страницы
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -275,7 +271,6 @@ class VPNProvider:
 
                 body = self._body_text()
 
-                # Если кнопка в состоянии "Готовим ключ" — просто ждём, не жмём и не перезагружаем
                 if "Готовим ключ" in body or "Готовим" in body:
                     log.info("Nexel: ждём генерацию ключа... (%d)", attempt + 1)
                     self._page.wait_for_timeout(3000)
@@ -288,8 +283,7 @@ class VPNProvider:
                         self._page.wait_for_timeout(4000)
                         continue
 
-                # Если ключ уже появился, могли быть кнопки «Показать / Скопировать»
-                self._js_click_text(["Показать ключ", "Скопировать ключ", "Показать ссылку"])
+                self._js_click_text(["Показать ключ", "Скопировать ключ", "Показать ссылку", "Мои ключи", "Подписки"])
                 self._page.wait_for_timeout(3000)
 
         # --- Chik-Chirik VPN ---
@@ -307,12 +301,10 @@ class VPNProvider:
                 if key:
                     return key
 
-                # Если открылось модальное окно подтверждения
                 self._js_click_text(["Активировать", "Подтвердить", "Продолжить", "Получить"])
                 self._page.wait_for_timeout(4000)
 
-            # Если ключа всё ещё нет — заходим в разделы «Подписки» / «Подключить VPN» / «Настройки»
-            for label in ["Подписки", "Подключить VPN", "Настройки"]:
+            for label in ["Подписки", "Подключить VPN", "Настройки", "Мои ключи"]:
                 key = self._extract_key()
                 if key:
                     return key
@@ -324,11 +316,9 @@ class VPNProvider:
                     if key:
                         return key
 
-            # Иногда на странице подписки есть кнопка «Скопировать / Показать»
             self._js_click_text(["Скопировать ссылку", "Показать ссылку", "Скопировать", "Показать ключ"])
             self._page.wait_for_timeout(4000)
 
-        # --- Общий цикл ожидания/проверки ---
         for _ in range(6):
             key = self._extract_key()
             if key:
