@@ -4,6 +4,37 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
+NET_HOOK = """
+(() => {
+    window.__captured = [];
+    const origFetch = window.fetch;
+    window.fetch = async (...args) => {
+        const res = await origFetch(...args);
+        try {
+            res.clone().text().then(t => {
+                if (t && t.length < 500000) window.__captured.push(t);
+            }).catch(()=>{});
+        } catch(e) {}
+        return res;
+    };
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url) {
+        this._url = url;
+        return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+        this.addEventListener('load', function() {
+            try {
+                if (this.responseText && this.responseText.length < 500000)
+                    window.__captured.push(this.responseText);
+            } catch(e) {}
+        });
+        return origSend.apply(this, arguments);
+    };
+})();
+"""
+
 
 class VPNProvider:
     def __init__(self, cfg: dict, headless=True):
@@ -23,6 +54,7 @@ class VPNProvider:
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36")
         )
+        ctx.add_init_script(NET_HOOK)
         self._page = ctx.new_page()
 
     def _diagnose(self, stage: str):
@@ -31,7 +63,7 @@ class VPNProvider:
         except Exception:
             url = "?"
         try:
-            text = self._page.locator("body").inner_text(timeout=3000)[:700].replace("\n", " | ")
+            text = self._page.locator("body").inner_text(timeout=3000)[:800].replace("\n", " | ")
         except Exception:
             text = ""
         log.info("=== DIAG %s ===", stage)
@@ -139,12 +171,11 @@ class VPNProvider:
             return False
         if '/og/' in low:
             return False
-
         if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://", "wireguard://")):
             return True
-
-        # Любая ссылка вида sub.* / *sub* / subscription / key / token
-        if re.search(r'https?://[^\s"\'<>]*(sub[.\-]|/sub|subscription|subscribe|/key|/token|/config|clash|v2ray|vless|vmess|trojan)[^\s"\'<>]*', val, re.I):
+        if "sub." in low and "chik-chirikvpn.com" in low:
+            return True
+        if re.search(r'https?://[^\s"\'<>]*(?:/sub|subscription|subscribe|/key|/token|/config|clash|v2ray)[^\s"\'<>]*', val, re.I):
             return True
         return False
 
@@ -160,7 +191,7 @@ class VPNProvider:
             r'(hy2://[^\s"\'<>]+)',
             r'(tuic://[^\s"\'<>]+)',
             r'(https?://sub\.[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]*(?:/sub|subscription|subscribe|/key|/token|/config|clash|v2ray|vless|vmess|trojan)[^\s"\'<>]*)',
+            r'(https?://[^\s"\'<>]*(?:/sub|subscription|subscribe|/key|/token|/config|clash|v2ray)[^\s"\'<>]*)',
         ]
         for pat in patterns:
             for m in re.finditer(pat, text, re.I):
@@ -170,6 +201,18 @@ class VPNProvider:
         return None
 
     def _extract_key(self):
+        # 1. Перехваченные сетевые ответы
+        try:
+            captured = self._page.evaluate("() => window.__captured || []")
+            for item in captured:
+                if isinstance(item, str):
+                    key = self._scan_text_for_key(item)
+                    if key:
+                        return key
+        except Exception:
+            pass
+
+        # 2. Поля, ссылки, data-атрибуты, блоки текста
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -185,9 +228,9 @@ class VPNProvider:
                            || el.getAttribute('data-link') || el.getAttribute('data-sub');
                     if (v) res.push(v);
                 });
-                document.querySelectorAll('pre, code, .subscription, .key, .link, div').forEach(el => {
+                document.querySelectorAll('pre, code, .subscription, .key, .link, div, span').forEach(el => {
                     const t = (el.innerText || '').trim();
-                    if (t && t.length > 15 && t.length < 500) res.push(t);
+                    if (t && t.length > 15 && t.length < 600) res.push(t);
                 });
                 return res;
             }""")
@@ -197,7 +240,12 @@ class VPNProvider:
         for val in candidates:
             if self._is_good_key(val):
                 return val.strip()
+            # Внутри текста может быть ссылка
+            key = self._scan_text_for_key(val)
+            if key:
+                return key
 
+        # 3. HTML страницы целиком
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -205,6 +253,30 @@ class VPNProvider:
         key = self._scan_text_for_key(body_html)
         if key:
             return key
+
+        # 4. Попробуем прочитать значение поля "Ссылка на подписку" рядом с подписью
+        try:
+            sub_val = self._page.evaluate("""() => {
+                const labels = Array.from(document.querySelectorAll('*')).filter(el => (el.innerText || '').includes('Ссылка на подписку'));
+                for (const lab of labels) {
+                    let parent = lab.parentElement;
+                    for (let i = 0; i < 3 && parent; i++) {
+                        const inp = parent.querySelector('input, textarea');
+                        if (inp && inp.value && inp.value.length > 10) return inp.value;
+                        const a = parent.querySelector('a[href]');
+                        if (a && a.href && a.href.length > 10) return a.href;
+                        const txt = (parent.innerText || '').match(/https?:\\/\\/[^\\s]+/);
+                        if (txt) return txt[0];
+                        parent = parent.parentElement;
+                    }
+                }
+                return null;
+            }""")
+            if sub_val and self._is_good_key(sub_val):
+                return sub_val.strip()
+        except Exception:
+            pass
+
         return None
 
     def _body_text(self) -> str:
@@ -229,7 +301,14 @@ class VPNProvider:
                 if key:
                     return key
 
-            for _ in range(6):
+            # Если после активации нужно ещё что-то нажать/подтвердить
+            self._js_click_text(["Подключить VPN", "Подписки"])
+            self._page.wait_for_timeout(4000)
+            key = self._extract_key()
+            if key:
+                return key
+
+            for _ in range(8):
                 key = self._extract_key()
                 if key:
                     return key
