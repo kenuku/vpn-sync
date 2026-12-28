@@ -13,10 +13,10 @@ PROVIDERS = {
         "signup_url": "https://nexelvpn.ru/auth",
         "interval_days": 4,
         "selectors": {
-            "email":       "input[data-email], input[type='email']",
-            "submit":      "button[data-send], button[type='submit']",
-            "code_input":  "input[data-code], input[inputmode='numeric'], input[name='code']",
-            "code_submit": None,
+            "email":       "input[type='email'], input[name='email'], input[placeholder*='mail']",
+            "submit":      "button[type='submit'], button:has-text('Продолжить'), button:has-text('Получить код')",
+            "code_input":  "input[type='text'], input[inputmode='numeric'], input[name*='code']",
+            "code_submit": "button[type='submit'], button:has-text('Войти'), button:has-text('Подтвердить')",
         },
     },
     "chik_chirik": {
@@ -24,10 +24,10 @@ PROVIDERS = {
         "signup_url": "https://chik-chirikvpn.com/registration",
         "interval_days": 2,
         "selectors": {
-            "email":       "input[type='email'], input[name='email']",
-            "submit":      "button[type='submit']",
-            "code_input":  "input[name='code'], input[inputmode='numeric'], input[type='tel']",
-            "code_submit": "button[type='submit']",
+            "email":       "input[type='email'], input[name='email'], input[name='login']",
+            "submit":      "button[type='submit'], button:has-text('Получить код'), button:has-text('Продолжить')",
+            "code_input":  "input[name='code'], input[inputmode='numeric'], input[type='tel'], input[type='text']",
+            "code_submit": "button[type='submit'], button:has-text('Войти'), button:has-text('Подтвердить')",
         },
     },
 }
