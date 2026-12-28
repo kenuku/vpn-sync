@@ -134,7 +134,6 @@ class VPNProvider:
             return False
         low = val.lower()
 
-        # Игнорируем всё, что ведёт на GitHub, Telegram, чаты, картинки, скрипты
         if any(x in low for x in (
             "github.com", "githubusercontent.com", "chatwood", "widget?website_token",
             "telegram", "t.me/", "javascript:", "mailto:"
@@ -145,7 +144,6 @@ class VPNProvider:
         if '/og/' in low:
             return False
 
-        # Сначала — прямые ссылки подписки на домен chik-chirikvpn
         if "chik-chirikvpn.com" in low and "sub." in low:
             return True
 
@@ -178,7 +176,6 @@ class VPNProvider:
         return None
 
     def _extract_key(self):
-        # 1. Поля, ссылки, data-атрибуты и текст
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -210,7 +207,6 @@ class VPNProvider:
             if key:
                 return key
 
-        # 2. Поиск конкретно рядом с надписью "Ссылка на подписку"
         try:
             sub_val = self._page.evaluate("""() => {
                 const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -236,7 +232,6 @@ class VPNProvider:
         except Exception:
             pass
 
-        # 3. HTML страницы целиком
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -257,28 +252,32 @@ class VPNProvider:
         self._page.wait_for_timeout(3000)
 
         if "chik" in self.name:
+            # 1. Пробуем забрать ключ сразу (он может уже быть на странице)
             key = self._extract_key()
             if key:
                 return key
 
             body = self._body_text()
             if "Попробовать бесплатно" in body:
+                # Нажимаем "Попробовать бесплатно" — но НЕ "Подключить VPN", чтобы не уйти на инструкции
                 self._js_click_text(["Попробовать бесплатно"])
-                self._page.wait_for_timeout(5000)
+                self._page.wait_for_timeout(4000)
+
+            # 2. Ждём появления ключа прямо на главной кабинета
+            for attempt in range(10):
                 key = self._extract_key()
                 if key:
                     return key
 
-            self._js_click_text(["Подключить VPN", "Подписки"])
-            self._page.wait_for_timeout(4000)
-            key = self._extract_key()
-            if key:
-                return key
+                # Если вдруг ушли на страницу инструкций — возвращаемся в кабинет
+                if "section=instructions" in self._page.url:
+                    try:
+                        self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
+                        self._page.wait_for_timeout(3000)
+                    except Exception:
+                        pass
 
-            for _ in range(8):
-                key = self._extract_key()
-                if key:
-                    return key
+                log.info("Chik: ждём ссылку на подписку... (%d)", attempt + 1)
                 self._page.wait_for_timeout(3000)
 
         self._diagnose("get_subscription_failed")
