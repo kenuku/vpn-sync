@@ -2,7 +2,7 @@ name: VPN Trial Refresh
 
 on:
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "0 3 */2 * *"
   workflow_dispatch:
 
 jobs:
@@ -37,6 +37,7 @@ jobs:
           git add keys/ subscription.txt 2>/dev/null || true
           git diff --cached --quiet && echo "no changes" && exit 0
           git commit -m "refresh trials $(date -u +%F)"
+          git pull --rebase --autostash origin HEAD || true
           git push
 
       - name: Upload debug
