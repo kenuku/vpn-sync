@@ -24,6 +24,19 @@ class VPNProvider:
                         "Chrome/122.0.0.0 Safari/537.36")
         )
         self._page = ctx.new_page()
+        # Перехват всех сетевых ответов
+        self._captured = []
+        self._page.on("response", self._on_response)
+
+    def _on_response(self, response):
+        try:
+            url = response.url
+            if "chik-chirikvpn.com" in url:
+                body = response.text()
+                if body and ("sub.chik-chirikvpn.com" in body or "/sub/" in body):
+                    self._captured.append(body)
+        except Exception:
+            pass
 
     def _fill(self, selector: str, value: str):
         self._page.locator(selector).first.fill(value)
@@ -114,7 +127,13 @@ class VPNProvider:
         self._page.wait_for_timeout(5000)
 
     def _extract_key(self):
-        # 1. DOM: ищем любой элемент с sub.chik-chirikvpn.com
+        # 1. Из перехваченных сетевых ответов
+        for body in self._captured:
+            m = re.search(r'https?://sub\.chik-chirikvpn\.com[^\s"\'<>\\]+', body)
+            if m:
+                return m.group(0)
+
+        # 2. Из DOM
         try:
             sub_val = self._page.evaluate("""() => {
                 const all = Array.from(document.querySelectorAll('*'));
@@ -135,7 +154,7 @@ class VPNProvider:
         except Exception:
             pass
 
-        # 2. HTML
+        # 3. Из HTML
         try:
             body_html = self._page.locator("body").inner_html()
             m = re.search(r'https?://sub\.chik-chirikvpn\.com[^\s"\'<>\\]+', body_html)
@@ -165,23 +184,47 @@ class VPNProvider:
                 self._js_click_text(["Попробовать бесплатно"])
                 self._page.wait_for_timeout(5000)
 
-            # Несколько раз перезагружаем /cabinet, пока не появится ссылка
-            for attempt in range(6):
+            # Ждём активации тарифа и появления ссылки
+            for attempt in range(12):
                 key = self._extract_key()
                 if key:
                     return key
 
-                log.info("Chik: перезагружаем кабинет и ищем ссылку... (%d)", attempt + 1)
-                try:
-                    self._page.goto("https://chik-chirikvpn.com/cabinet",
-                                    wait_until="domcontentloaded", timeout=30000)
-                except Exception:
-                    pass
+                body = self._body_text()
+                # Если тариф уже активирован, но ссылки нет — жмём на кнопки рядом с "Ссылка на подписку"
+                if "дня осталось" in body or "Действует до" in body:
+                    try:
+                        # Пробуем нажать на кнопку "Скопировать" рядом с полем ссылки
+                        self._page.evaluate("""() => {
+                            const labels = Array.from(document.querySelectorAll('*')).filter(el => (el.innerText || '').includes('Ссылка на подписку'));
+                            for (const lab of labels) {
+                                let el = lab.parentElement;
+                                for (let i = 0; i < 4 && el; i++) {
+                                    const btns = el.querySelectorAll('button, a, [role=button], div[onclick]');
+                                    if (btns.length > 0) {
+                                        btns[0].click();
+                                        return;
+                                    }
+                                    el = el.parentElement;
+                                }
+                            }
+                        }""")
+                        self._page.wait_for_timeout(2000)
+                    except Exception:
+                        pass
+
+                log.info("Chik: ждём ссылку... (%d)", attempt + 1)
+                self._page.wait_for_timeout(3000)
+
+            # Если не нашли — перезагружаем кабинет
+            try:
+                self._page.goto("https://chik-chirikvpn.com/cabinet", wait_until="domcontentloaded", timeout=30000)
                 self._page.wait_for_timeout(5000)
-
                 key = self._extract_key()
                 if key:
                     return key
+            except Exception:
+                pass
 
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
             f.write(self._page.content())
