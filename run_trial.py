@@ -16,10 +16,17 @@ def is_valid_key(val: str) -> bool:
     if not val or len(val) < 15:
         return False
     low = val.lower()
+
+    # Наши рабочие ссылки подписки Chik-Chirik
+    if "sub.chik-chirikvpn.com" in low:
+        return True
+
     if any(x in low for x in ("chatwood", "widget?website_token")):
         return False
+
     if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://")):
         return True
+
     if ("/sub" in low or "subscription" in low or "clash" in low) and low.startswith("http"):
         return True
     return False
@@ -69,7 +76,7 @@ def refresh_provider(name: str, cfg: dict) -> bool:
         log.info("  Код: %s", code)
         vpn.confirm(code)
         sub_url = vpn.get_subscription()
-        log.info("  Ключ: %s", sub_url[:80] + "...")
+        log.info("  Ключ: %s", sub_url)
 
         os.makedirs(KEYS_DIR, exist_ok=True)
         with open(f"{KEYS_DIR}/{name}.txt", "w", encoding="utf-8") as f:
