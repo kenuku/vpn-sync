@@ -1,53 +1,46 @@
 import re
 import time
-import httpx
+from tempemail_sdk import generate_email, get_emails
+from tempemail_sdk.models import GenerateEmailOptions, GetEmailsOptions, RetryConfig
 
 
 class MailTM:
-    API = "https://www.1secmail.com/api/v1/"
-
     def __init__(self):
-        # Отключаем проверку SSL, чтобы обойти ошибку сертификата 1secmail
-        self.client = httpx.Client(timeout=30.0, verify=False)
-        self.email = None
-        self.login = None
-        self.domain = None
+        self.info = None
 
     def create(self) -> str:
-        resp = self.client.get(f"{self.API}?action=genRandomMailbox&count=1")
-        resp.raise_for_status()
-        data = resp.json()
-        if not data:
-            raise RuntimeError("1secmail не выдал адрес")
-        self.email = data[0]
-        self.login, self.domain = self.email.split("@")
-        return self.email
+        self.info = generate_email(
+            GenerateEmailOptions(
+                channel="temp-mail-io",
+                retry=RetryConfig(max_retries=3, initial_delay=2.0),
+            )
+        )
+        return self.info.email
 
     def wait_code(self, timeout=180, poll=5) -> str:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                resp = self.client.get(
-                    f"{self.API}?action=getMessages&login={self.login}&domain={self.domain}"
+                result = get_emails(
+                    GetEmailsOptions(
+                        channel=self.info.channel,
+                        email=self.info.email,
+                        token=self.info.token,
+                    )
                 )
-                resp.raise_for_status()
-                msgs = resp.json()
-                for m in msgs:
-                    msg_id = m["id"]
-                    detail = self.client.get(
-                        f"{self.API}?action=readMessage&login={self.login}&domain={self.domain}&id={msg_id}"
-                    ).json()
-                    text = detail.get("textBody", "") or ""
-                    match = re.search(r"\b(\d{4,6})\b", text)
-                    if match:
-                        return match.group(1)
+                if result.success:
+                    for email in result.emails:
+                        text = email.text or email.html or ""
+                        match = re.search(r"\b(\d{4,6})\b", text)
+                        if match:
+                            return match.group(1)
             except Exception:
                 pass
             time.sleep(poll)
-        raise TimeoutError("Код не пришёл с 1secmail")
+        raise TimeoutError("Код не пришёл с почты")
 
     def close(self):
-        self.client.close()
+        pass
 
 
 def get_mail_client(backend: str):
