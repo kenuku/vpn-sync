@@ -1,0 +1,47 @@
+name: VPN Trial Refresh
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+
+      - name: Run trials
+        env:
+          TEMP_MAIL_BACKEND: mailtm
+        run: python run_trial.py
+
+      - name: Commit
+        run: |
+          git config user.name "vpn-trial-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add keys/ subscription.txt
+          git diff --cached --quiet && echo "no changes" && exit 0
+          git commit -m "refresh trials $(date -u +%F)"
+          git push
+
+      - name: Upload debug on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug_*
