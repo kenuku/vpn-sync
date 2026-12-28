@@ -1,5 +1,4 @@
 import re
-import time
 import logging
 from playwright.sync_api import sync_playwright
 
@@ -34,18 +33,18 @@ class VPNProvider:
         try:
             inputs = self._page.evaluate("""() => Array.from(document.querySelectorAll('input, textarea')).map(el => ({
                 type: el.type || '', name: el.name || '', id: el.id || '',
-                ph: el.placeholder || '', val: (el.value || '').slice(0, 60)
+                ph: el.placeholder || '', val: (el.value || '').slice(0, 80)
             }))""")
         except Exception:
             inputs = []
         try:
-            buttons = self._page.evaluate("""() => Array.from(document.querySelectorAll('button, [role=button]')).map(el => ({
-                text: (el.innerText || '').trim().slice(0, 60), type: el.type || '', id: el.id || ''
-            }))""")
+            buttons = self._page.evaluate("""() => Array.from(document.querySelectorAll('button, a, [role=button]')).map(el => ({
+                text: (el.innerText || '').trim().slice(0, 60), tag: el.tagName
+            })).slice(0, 30)""")
         except Exception:
             buttons = []
         try:
-            text = self._page.locator("body").inner_text(timeout=3000)[:800].replace("\n", " | ")
+            text = self._page.locator("body").inner_text(timeout=3000)[:900].replace("\n", " | ")
         except Exception:
             text = ""
         log.info("=== DIAG %s ===", stage)
@@ -58,7 +57,6 @@ class VPNProvider:
         self._page.locator(selector).first.fill(value)
 
     def _fill_code(self, code: str) -> bool:
-        # 1. Если код вводится в 6 отдельных окошек (Chik-Chirik)
         boxes = self._page.locator("input[id^='otp-input-']")
         if boxes.count() > 0:
             for i, digit in enumerate(code):
@@ -70,7 +68,6 @@ class VPNProvider:
                 self._page.keyboard.type(digit, delay=50)
             return True
 
-        # 2. Обычное одно поле
         try:
             self._page.locator(self.sel["code_input"]).first.fill(code)
             return False
@@ -93,6 +90,29 @@ class VPNProvider:
         except Exception:
             self._page.keyboard.press("Enter")
 
+    def _js_click_text(self, texts):
+        """Надёжный клик через JS по кнопке/ссылке с нужным текстом."""
+        script = """(texts) => {
+            const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
+            for (const t of texts) {
+                const el = els.find(e => (e.innerText || '').toLowerCase().includes(t.toLowerCase()));
+                if (el) {
+                    el.scrollIntoView({block: 'center'});
+                    el.click();
+                    return (el.innerText || '').trim().slice(0, 60);
+                }
+            }
+            return null;
+        }"""
+        try:
+            clicked = self._page.evaluate(script, texts)
+            if clicked:
+                log.info("JS clicked: %s", clicked)
+            return clicked
+        except Exception as e:
+            log.info("JS click error: %s", e)
+            return None
+
     def register(self, email: str):
         self._start()
         self._page.goto(self.cfg["signup_url"], wait_until="domcontentloaded", timeout=60000)
@@ -108,7 +128,6 @@ class VPNProvider:
         self._page.wait_for_timeout(1500)
 
         if used_otp:
-            # На сайте с 6 окошками форма обычно отправляется сама после последней цифры
             self._page.keyboard.press("Enter")
         else:
             self._click(self.sel["code_submit"], timeout=5000)
@@ -117,7 +136,7 @@ class VPNProvider:
         self._diagnose("after_confirm")
 
     def _extract_key(self):
-        # 1. Ищем в полях, ссылках и data-атрибутах
+        # 1. Поля, ссылки, data-атрибуты, code/pre
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -128,11 +147,12 @@ class VPNProvider:
                     const h = el.getAttribute('href');
                     if (h && h.length > 10) res.push(h);
                 });
-                document.querySelectorAll('[data-clipboard-text], [data-url], [data-link]').forEach(el => {
-                    const v = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url') || el.getAttribute('data-link');
+                document.querySelectorAll('[data-clipboard-text], [data-url], [data-link], [data-sub]').forEach(el => {
+                    const v = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url')
+                           || el.getAttribute('data-link') || el.getAttribute('data-sub');
                     if (v) res.push(v);
                 });
-                document.querySelectorAll('pre, code').forEach(el => {
+                document.querySelectorAll('pre, code, .subscription, .key, .link').forEach(el => {
                     if (el.innerText && el.innerText.length > 15) res.push(el.innerText.trim());
                 });
                 return res;
@@ -152,7 +172,7 @@ class VPNProvider:
                 if re.search(r'(sub|key|token|config|clash|vless|vmess|trojan|chatwood|nexelvpn)', val, re.I):
                     return val
 
-        # 2. Ищем в HTML страницы
+        # 2. Поиск в HTML body
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -178,8 +198,7 @@ class VPNProvider:
     def get_subscription(self) -> str:
         self._page.wait_for_timeout(3000)
 
-        # Если на странице есть кнопка получения бесплатного ключа — жмём её
-        for _ in range(10):
+        for step in range(8):
             key = self._extract_key()
             if key:
                 return key
@@ -189,31 +208,45 @@ class VPNProvider:
             except Exception:
                 body_text = ""
 
-            clicked = False
+            clicked = None
+            # NexelVPN: кнопка получения пробного ключа
             if "Получить 5 дней" in body_text or "Готовим ключ" in body_text or "КЛЮЧА ПОКА НЕТ" in body_text:
-                for sel in [
-                    "button:has-text('Получить 5 дней')",
-                    "button:has-text('Получить')",
-                    "button:has-text('Готовим ключ')",
-                ]:
-                    try:
-                        btn = self._page.locator(sel).first
-                        if btn.is_visible():
-                            btn.click(timeout=3000)
-                            clicked = True
-                            break
-                    except Exception:
-                        pass
+                clicked = self._js_click_text([
+                    "Получить 5 дней бесплатно",
+                    "Получить 5 дней",
+                    "Готовим ключ",
+                    "Получить ключ",
+                ])
 
-            self._page.wait_for_timeout(3000 if clicked else 2000)
+            # Chik-Chirik VPN: активация бесплатного тарифа
+            if not clicked and "Попробовать бесплатно" in body_text:
+                clicked = self._js_click_text([
+                    "Попробовать бесплатно",
+                    "Активировать",
+                    "Подключить VPN",
+                ])
 
-            # Иногда ключ появляется только после перезагрузки кабинета
+            # Возможные подтверждения в модальных окнах
+            if not clicked:
+                clicked = self._js_click_text([
+                    "Подтвердить",
+                    "Активировать",
+                    "Продолжить",
+                    "Да",
+                ])
+
+            self._page.wait_for_timeout(4000 if clicked else 2000)
+
+            # После активации тарифа может понадобиться перезагрузка кабинета
             try:
                 if "cabinet" in self._page.url:
                     self._page.reload(wait_until="domcontentloaded", timeout=30000)
-                    self._page.wait_for_timeout(2000)
+                    self._page.wait_for_timeout(2500)
             except Exception:
                 pass
+
+            if step in (1, 3):
+                self._diagnose(f"after_click_step_{step}")
 
         key = self._extract_key()
         if key:
