@@ -30,7 +30,8 @@ class VPNProvider:
 
     def register(self, email: str):
         self._start()
-        self._page.goto(self.cfg["signup_url"], wait_until="networkidle")
+        # Ждём только готовности DOM, а не полной остановки сети, и даём 60 секунд
+        self._page.goto(self.cfg["signup_url"], wait_until="domcontentloaded", timeout=60000)
         self._page.screenshot(path=f"debug_{self.name}_1_signup.png", full_page=True)
         self._fill(self.sel["email"], email)
         self._click(self.sel["submit"])
