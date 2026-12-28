@@ -25,34 +25,38 @@ class VPNProvider:
     def _fill(self, selector: str, value: str):
         self._page.locator(selector).first.fill(value)
 
-    def _click(self, selector: str):
-        self._page.locator(selector).first.click()
+    def _click(self, selector: str, timeout: int = 10000):
+        try:
+            self._page.locator(selector).first.click(timeout=timeout)
+        except Exception:
+            # Если кнопки нет, форма может отправляться автоматически по нажатию Enter
+            self._page.keyboard.press("Enter")
 
     def register(self, email: str):
         self._start()
-        # Ждём только готовности DOM, а не полной остановки сети, и даём 60 секунд
         self._page.goto(self.cfg["signup_url"], wait_until="domcontentloaded", timeout=60000)
-        self._page.screenshot(path=f"debug_{self.name}_1_signup.png", full_page=True)
+        self._page.wait_for_timeout(2000)
         self._fill(self.sel["email"], email)
         self._click(self.sel["submit"])
-        self._page.wait_for_timeout(2500)
-        self._page.screenshot(path=f"debug_{self.name}_2_after_submit.png", full_page=True)
+        self._page.wait_for_timeout(3000)
 
     def confirm(self, code: str):
+        self._page.wait_for_timeout(1500)
         self._fill(self.sel["code_input"], code)
-        if self.sel.get("code_submit"):
-            self._click(self.sel["code_submit"])
-        self._page.wait_for_timeout(4000)
-        self._page.screenshot(path=f"debug_{self.name}_3_after_code.png", full_page=True)
+        self._page.wait_for_timeout(1000)
+        self._click(self.sel["code_submit"], timeout=8000)
+        self._page.wait_for_timeout(5000)
 
     def get_subscription(self) -> str:
+        # Ждём, пока кабинет прогрузится
+        self._page.wait_for_timeout(3000)
         html = self._page.content()
         patterns = [
             r'(vless://[^\s"\'<>]+)',
             r'(vmess://[^\s"\'<>]+)',
             r'(trojan://[^\s"\'<>]+)',
             r'(ss://[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]+(?:sub|subscription|key)[^\s"\'<>]*)',
+            r'(https?://[^\s"\'<>]+(?:sub|subscription|key|nexel|chik)[^\s"\'<>]*)',
         ]
         for pat in patterns:
             m = re.search(pat, html)
