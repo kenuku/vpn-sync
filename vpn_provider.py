@@ -4,37 +4,6 @@ from playwright.sync_api import sync_playwright
 
 log = logging.getLogger(__name__)
 
-NET_HOOK = """
-(() => {
-    window.__captured = [];
-    const origFetch = window.fetch;
-    window.fetch = async (...args) => {
-        const res = await origFetch(...args);
-        try {
-            res.clone().text().then(t => {
-                if (t && t.length < 200000) window.__captured.push(t);
-            }).catch(()=>{});
-        } catch(e) {}
-        return res;
-    };
-    const origOpen = XMLHttpRequest.prototype.open;
-    const origSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function(method, url) {
-        this._url = url;
-        return origOpen.apply(this, arguments);
-    };
-    XMLHttpRequest.prototype.send = function() {
-        this.addEventListener('load', function() {
-            try {
-                if (this.responseText && this.responseText.length < 200000)
-                    window.__captured.push(this.responseText);
-            } catch(e) {}
-        });
-        return origSend.apply(this, arguments);
-    };
-})();
-"""
-
 
 class VPNProvider:
     def __init__(self, cfg: dict, headless=True):
@@ -54,7 +23,6 @@ class VPNProvider:
                         "AppleWebKit/537.36 (KHTML, like Gecko) "
                         "Chrome/122.0.0.0 Safari/537.36")
         )
-        ctx.add_init_script(NET_HOOK)
         self._page = ctx.new_page()
 
     def _diagnose(self, stage: str):
@@ -63,19 +31,11 @@ class VPNProvider:
         except Exception:
             url = "?"
         try:
-            inputs = self._page.evaluate("""() => Array.from(document.querySelectorAll('input, textarea')).map(el => ({
-                type: el.type || '', name: el.name || '', id: el.id || '',
-                ph: el.placeholder || '', val: (el.value || '').slice(0, 80)
-            }))""")
-        except Exception:
-            inputs = []
-        try:
             text = self._page.locator("body").inner_text(timeout=3000)[:700].replace("\n", " | ")
         except Exception:
             text = ""
         log.info("=== DIAG %s ===", stage)
         log.info("URL: %s", url)
-        log.info("INPUTS: %s", inputs)
         log.info("TEXT: %s", text)
 
     def _fill(self, selector: str, value: str):
@@ -179,9 +139,12 @@ class VPNProvider:
             return False
         if '/og/' in low:
             return False
+
         if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://", "wireguard://")):
             return True
-        if re.search(r'https?://[^\s"\'<>]+(?:/sub/|/subscription|/subscribe|/api/sub|/link/|/key/|/token=|/connect/|clash|v2ray|outline|wireguard|wg=|config/)[^\s"\'<>]*', val, re.I):
+
+        # Любая ссылка вида sub.* / *sub* / subscription / key / token
+        if re.search(r'https?://[^\s"\'<>]*(sub[.\-]|/sub|subscription|subscribe|/key|/token|/config|clash|v2ray|vless|vmess|trojan)[^\s"\'<>]*', val, re.I):
             return True
         return False
 
@@ -196,7 +159,8 @@ class VPNProvider:
             r'(ss://[^\s"\'<>]+)',
             r'(hy2://[^\s"\'<>]+)',
             r'(tuic://[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]+(?:/sub/|/subscription|/subscribe|/api/sub|/link/|/key/|/token=|/connect/|clash|v2ray|outline|wireguard|wg=|config/)[^\s"\'<>]*)',
+            r'(https?://sub\.[^\s"\'<>]+)',
+            r'(https?://[^\s"\'<>]*(?:/sub|subscription|subscribe|/key|/token|/config|clash|v2ray|vless|vmess|trojan)[^\s"\'<>]*)',
         ]
         for pat in patterns:
             for m in re.finditer(pat, text, re.I):
@@ -206,16 +170,6 @@ class VPNProvider:
         return None
 
     def _extract_key(self):
-        try:
-            captured = self._page.evaluate("() => window.__captured || []")
-            for item in captured:
-                if isinstance(item, str):
-                    key = self._scan_text_for_key(item)
-                    if key:
-                        return key
-        except Exception:
-            pass
-
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -231,8 +185,9 @@ class VPNProvider:
                            || el.getAttribute('data-link') || el.getAttribute('data-sub');
                     if (v) res.push(v);
                 });
-                document.querySelectorAll('pre, code, .subscription, .key, .link').forEach(el => {
-                    if (el.innerText && el.innerText.length > 15) res.push(el.innerText.trim());
+                document.querySelectorAll('pre, code, .subscription, .key, .link, div').forEach(el => {
+                    const t = (el.innerText || '').trim();
+                    if (t && t.length > 15 && t.length < 500) res.push(t);
                 });
                 return res;
             }""")
@@ -261,28 +216,7 @@ class VPNProvider:
     def get_subscription(self) -> str:
         self._page.wait_for_timeout(3000)
 
-        # --- NexelVPN ---
-        if "nexel" in self.name:
-            clicked = False
-            for attempt in range(15):
-                key = self._extract_key()
-                if key:
-                    return key
-
-                body = self._body_text()
-
-                if not clicked and ("Получить 5 дней" in body or "КЛЮЧА ПОКА НЕТ" in body):
-                    res = self._js_click_text(["Получить 5 дней бесплатно", "Получить 5 дней", "Получить ключ"])
-                    if res:
-                        clicked = True
-                        self._page.wait_for_timeout(3000)
-                        continue
-
-                log.info("Nexel: ждём генерацию ключа... (%d)", attempt + 1)
-                self._page.wait_for_timeout(3000)
-
-        # --- Chik-Chirik VPN ---
-        elif "chik" in self.name:
+        if "chik" in self.name:
             key = self._extract_key()
             if key:
                 return key
@@ -290,40 +224,16 @@ class VPNProvider:
             body = self._body_text()
             if "Попробовать бесплатно" in body:
                 self._js_click_text(["Попробовать бесплатно"])
-                self._page.wait_for_timeout(4000)
-
+                self._page.wait_for_timeout(5000)
                 key = self._extract_key()
                 if key:
                     return key
 
-                for label in ["Активировать", "Подтвердить", "Продолжить", "Получить", "Начать", "Оформить"]:
-                    self._js_click_text([label])
+            for _ in range(6):
+                key = self._extract_key()
+                if key:
+                    return key
                 self._page.wait_for_timeout(3000)
-
-                key = self._extract_key()
-                if key:
-                    return key
-
-            for label in ["Подписки", "Подключить VPN", "Мои ключи"]:
-                key = self._extract_key()
-                if key:
-                    return key
-                body = self._body_text()
-                if label in body:
-                    self._js_click_text([label])
-                    self._page.wait_for_timeout(4000)
-                    key = self._extract_key()
-                    if key:
-                        return key
-
-            self._js_click_text(["Скопировать ссылку", "Показать ссылку", "Скопировать", "Показать ключ", "Получить ключ"])
-            self._page.wait_for_timeout(4000)
-
-        for _ in range(6):
-            key = self._extract_key()
-            if key:
-                return key
-            self._page.wait_for_timeout(3000)
 
         self._diagnose("get_subscription_failed")
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
