@@ -4,7 +4,8 @@ from tempmail import TempMail
 
 class MailTM:
     def __init__(self):
-        self.mail = TempMail()
+        # Принудительно используем Guerrilla Mail, так как mail.tm сейчас недоступен
+        self.mail = TempMail(provider="guerrilla")
         self.email = None
 
     def create(self) -> str:
@@ -17,7 +18,7 @@ class MailTM:
         match = re.search(r"\b(\d{4,6})\b", msg.text_body or "")
         if match:
             return match.group(1)
-        raise TimeoutError("Код не пришёл с почты")
+        raise TimeoutError("Код не пришёл с почты Guerrilla")
 
     def close(self):
         pass
