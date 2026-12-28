@@ -1,4 +1,5 @@
 import re
+import time
 import logging
 from playwright.sync_api import sync_playwright
 
@@ -39,36 +40,43 @@ class VPNProvider:
             inputs = []
         try:
             buttons = self._page.evaluate("""() => Array.from(document.querySelectorAll('button, [role=button]')).map(el => ({
-                text: (el.innerText || '').trim().slice(0, 40), type: el.type || '', id: el.id || ''
+                text: (el.innerText || '').trim().slice(0, 60), type: el.type || '', id: el.id || ''
             }))""")
         except Exception:
             buttons = []
         try:
-            links = self._page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map(el => el.getAttribute('href')).filter(h => h && !/\\.(css|js|png|jpg|jpeg|svg|ico|woff)/i.test(h)).slice(0, 20)""")
-        except Exception:
-            links = []
-        try:
-            text = self._page.locator("body").inner_text(timeout=3000)[:700].replace("\n", " | ")
+            text = self._page.locator("body").inner_text(timeout=3000)[:800].replace("\n", " | ")
         except Exception:
             text = ""
         log.info("=== DIAG %s ===", stage)
         log.info("URL: %s", url)
         log.info("INPUTS: %s", inputs)
         log.info("BUTTONS: %s", buttons)
-        log.info("LINKS: %s", links)
         log.info("TEXT: %s", text)
 
     def _fill(self, selector: str, value: str):
         self._page.locator(selector).first.fill(value)
 
-    def _fill_code(self, code: str):
+    def _fill_code(self, code: str) -> bool:
+        # 1. Если код вводится в 6 отдельных окошек (Chik-Chirik)
+        boxes = self._page.locator("input[id^='otp-input-']")
+        if boxes.count() > 0:
+            for i, digit in enumerate(code):
+                box = self._page.locator(f"#otp-input-{i}")
+                if box.count() == 0:
+                    box = boxes.nth(min(i, boxes.count() - 1))
+                box.click()
+                box.fill("")
+                self._page.keyboard.type(digit, delay=50)
+            return True
+
+        # 2. Обычное одно поле
         try:
             self._page.locator(self.sel["code_input"]).first.fill(code)
+            return False
         except Exception:
-            # Если не нашли по селектору — ищем видимое поле, где значение ещё не равно email
             inputs = self._page.locator("input:visible")
-            count = inputs.count()
-            for i in range(count):
+            for i in range(inputs.count()):
                 el = inputs.nth(i)
                 typ = (el.get_attribute("type") or "text").lower()
                 if typ in ("hidden", "submit", "checkbox", "radio", "email"):
@@ -76,10 +84,10 @@ class VPNProvider:
                 if "@" in (el.input_value() or ""):
                     continue
                 el.fill(code)
-                return
+                return False
             raise
 
-    def _click(self, selector: str, timeout: int = 8000):
+    def _click(self, selector: str, timeout: int = 6000):
         try:
             self._page.locator(selector).first.click(timeout=timeout)
         except Exception:
@@ -96,15 +104,20 @@ class VPNProvider:
 
     def confirm(self, code: str):
         self._page.wait_for_timeout(1500)
-        self._fill_code(code)
-        self._page.wait_for_timeout(1000)
-        self._click(self.sel["code_submit"], timeout=8000)
+        used_otp = self._fill_code(code)
+        self._page.wait_for_timeout(1500)
+
+        if used_otp:
+            # На сайте с 6 окошками форма обычно отправляется сама после последней цифры
+            self._page.keyboard.press("Enter")
+        else:
+            self._click(self.sel["code_submit"], timeout=5000)
+
         self._page.wait_for_timeout(5000)
         self._diagnose("after_confirm")
 
-    def get_subscription(self) -> str:
-        self._page.wait_for_timeout(3000)
-
+    def _extract_key(self):
+        # 1. Ищем в полях, ссылках и data-атрибутах
         try:
             candidates = self._page.evaluate("""() => {
                 const res = [];
@@ -119,6 +132,9 @@ class VPNProvider:
                     const v = el.getAttribute('data-clipboard-text') || el.getAttribute('data-url') || el.getAttribute('data-link');
                     if (v) res.push(v);
                 });
+                document.querySelectorAll('pre, code').forEach(el => {
+                    if (el.innerText && el.innerText.length > 15) res.push(el.innerText.trim());
+                });
                 return res;
             }""")
         except Exception:
@@ -126,17 +142,17 @@ class VPNProvider:
 
         for val in candidates:
             val = val.strip()
-            if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "wireguard://")):
+            if any(val.startswith(p) for p in ("vless://", "vmess://", "trojan://", "ss://", "hy2://", "tuic://")):
                 return val
             if re.search(r'\.(jpg|jpeg|png|webp|svg|gif|ico|css|js)(\?|$)', val, re.I):
                 continue
             if '/og/' in val:
                 continue
             if re.search(r'https?://[^\s"\'<>]+', val):
-                # Берём ссылку, если она похожа на подписку или ключ
-                if re.search(r'(sub|key|token|config|clash|v2ray|outline|wg|vpn|client|api)', val, re.I):
+                if re.search(r'(sub|key|token|config|clash|vless|vmess|trojan|chatwood|nexelvpn)', val, re.I):
                     return val
 
+        # 2. Ищем в HTML страницы
         try:
             body_html = self._page.locator("body").inner_html()
         except Exception:
@@ -147,7 +163,7 @@ class VPNProvider:
             r'(vmess://[^\s"\'<>]+)',
             r'(trojan://[^\s"\'<>]+)',
             r'(ss://[^\s"\'<>]+)',
-            r'(https?://[^\s"\'<>]+(?:sub|subscription|key|token|config|clash)[^\s"\'<>]*)',
+            r'(https?://[^\s"\'<>]+(?:sub|subscription|key|token|config|clash|chatwood)[^\s"\'<>]*)',
         ]
         for pat in patterns:
             for m in re.finditer(pat, body_html, re.I):
@@ -157,6 +173,51 @@ class VPNProvider:
                 if '/og/' in url:
                     continue
                 return url
+        return None
+
+    def get_subscription(self) -> str:
+        self._page.wait_for_timeout(3000)
+
+        # Если на странице есть кнопка получения бесплатного ключа — жмём её
+        for _ in range(10):
+            key = self._extract_key()
+            if key:
+                return key
+
+            try:
+                body_text = self._page.locator("body").inner_text(timeout=3000)
+            except Exception:
+                body_text = ""
+
+            clicked = False
+            if "Получить 5 дней" in body_text or "Готовим ключ" in body_text or "КЛЮЧА ПОКА НЕТ" in body_text:
+                for sel in [
+                    "button:has-text('Получить 5 дней')",
+                    "button:has-text('Получить')",
+                    "button:has-text('Готовим ключ')",
+                ]:
+                    try:
+                        btn = self._page.locator(sel).first
+                        if btn.is_visible():
+                            btn.click(timeout=3000)
+                            clicked = True
+                            break
+                    except Exception:
+                        pass
+
+            self._page.wait_for_timeout(3000 if clicked else 2000)
+
+            # Иногда ключ появляется только после перезагрузки кабинета
+            try:
+                if "cabinet" in self._page.url:
+                    self._page.reload(wait_until="domcontentloaded", timeout=30000)
+                    self._page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+        key = self._extract_key()
+        if key:
+            return key
 
         self._diagnose("get_subscription_failed")
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
