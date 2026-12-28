@@ -107,7 +107,6 @@ class VPNProvider:
 
     def _normalize_sub(self, raw_url: str) -> str:
         cleaned = TRAILING_JUNK_RE.sub("", raw_url.strip())
-        # Убираем случайный обрыв HTML-сущностей вроде &amp;
         if cleaned.endswith("&amp"):
             cleaned = cleaned[:-4]
         return cleaned
@@ -240,6 +239,28 @@ class VPNProvider:
                 key = self._extract_key()
                 if key:
                     return key
+
+                # Закрываем боковое окно и пробуем открыть экран с «Подключить VPN»
+                if attempt in (1, 5, 9):
+                    try:
+                        self._page.evaluate("""() => {
+                            const btns = Array.from(document.querySelectorAll('button, a, [role=button]'));
+                            const closeBtn = btns.find(b =>
+                                (b.innerText || '').trim() === '×' ||
+                                (b.getAttribute('aria-label') || '').toLowerCase().includes('close')
+                            );
+                            if (closeBtn) closeBtn.click();
+                            const connectBtn = btns.find(b =>
+                                (b.innerText || '').toLowerCase().includes('подключить vpn')
+                            );
+                            if (connectBtn) {
+                                connectBtn.scrollIntoView({block: 'center'});
+                                connectBtn.click();
+                            }
+                        }""")
+                        self._page.wait_for_timeout(2000)
+                    except Exception:
+                        pass
 
                 if attempt in (3, 7) and not self._has_active_tariff():
                     self._activate_trial()
