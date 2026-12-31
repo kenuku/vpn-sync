@@ -5,6 +5,7 @@ import logging
 import subprocess
 from datetime import datetime, timezone
 from config import PROVIDERS, TEMP_MAIL_BACKEND, KEYS_DIR, SUBSCRIPTION_FILE
+from key_health import evaluate_key_state, fetch_panel_state
 from temp_mail import get_mail_client
 from vpn_provider import VPNProvider
 
@@ -114,15 +115,45 @@ def merge_subscriptions():
     return True
 
 
+def current_key_url(name: str):
+    path = f"{KEYS_DIR}/{name}.txt"
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip() or None
+
+
+def key_verdict(name: str) -> str:
+    """Живой ли текущий ключ провайдера: alive / dead / missing / unknown."""
+    url = current_key_url(name)
+    if url is None:
+        return "missing"
+    if not is_valid_key(url):
+        log.info("%s: ключ неверного формата — обновляем", name)
+        return "dead"
+    return evaluate_key_state(fetch_panel_state(url))
+
+
 def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
 
     refreshed_any = False
     for name, cfg in PROVIDERS.items():
-        if needs_refresh(name, cfg["interval_days"]):
-            if refresh_provider(name, cfg):
-                refreshed_any = True
+        verdict = key_verdict(name)
+        if verdict == "alive":
+            log.info("%s: подписка активна — пропускаем", name)
+            continue
+        if verdict == "unknown":
+            # Страница статуса недоступна — страхуемся старой датной rule'ой,
+            # чтобы не плодить триалы вслепую при сбое проверки
+            if not needs_refresh(name, cfg["interval_days"]):
+                log.info("%s: статус неизвестен, но ключ обновлялся недавно — пропускаем", name)
+                continue
+            log.info("%s: статус неизвестен и интервал вышел — обновляем", name)
+        # missing / dead / unknown+интервал → новый временный email и новый триал
+        if refresh_provider(name, cfg):
+            refreshed_any = True
 
     if refreshed_any or not os.path.exists(SUBSCRIPTION_FILE):
         merge_subscriptions()
