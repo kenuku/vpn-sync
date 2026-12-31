@@ -2,8 +2,6 @@ import os
 import base64
 import glob
 import logging
-import subprocess
-from datetime import datetime, timezone
 from config import PROVIDERS, TEMP_MAIL_BACKEND, KEYS_DIR, SUBSCRIPTION_FILE
 from key_health import evaluate_key_state, fetch_panel_state
 from temp_mail import get_mail_client
@@ -31,38 +29,6 @@ def is_valid_key(val: str) -> bool:
     if ("/sub" in low or "subscription" in low or "clash" in low) and low.startswith("http"):
         return True
     return False
-
-
-def last_commit_date(path: str):
-    if not os.path.exists(path):
-        return None
-    result = subprocess.run(
-        ["git", "log", "-1", "--format=%ct", "--", path],
-        capture_output=True, text=True
-    )
-    ts = result.stdout.strip()
-    if not ts:
-        return None
-    return datetime.fromtimestamp(int(ts), tz=timezone.utc)
-
-
-def needs_refresh(name: str, interval_days: int) -> bool:
-    path = f"{KEYS_DIR}/{name}.txt"
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            existing = f.read().strip()
-        if not is_valid_key(existing):
-            log.info("%s: файл есть, но ключ некорректный — обновляем", name)
-            return True
-
-    last = last_commit_date(path)
-    if last is None:
-        log.info("%s: файла нет, обновляем", name)
-        return True
-    days = (datetime.now(timezone.utc) - last).days
-    log.info("%s: обновлён %s (%d дн. назад, интервал %d)",
-             name, last.date(), days, interval_days)
-    return days >= interval_days
 
 
 def refresh_provider(name: str, cfg: dict) -> bool:
@@ -144,14 +110,8 @@ def main():
         if verdict == "alive":
             log.info("%s: подписка активна — пропускаем", name)
             continue
-        if verdict == "unknown":
-            # Страница статуса недоступна — страхуемся старой датной rule'ой,
-            # чтобы не плодить триалы вслепую при сбое проверки
-            if not needs_refresh(name, cfg["interval_days"]):
-                log.info("%s: статус неизвестен, но ключ обновлялся недавно — пропускаем", name)
-                continue
-            log.info("%s: статус неизвестен и интервал вышел — обновляем", name)
-        # missing / dead / unknown+интервал → новый временный email и новый триал
+        # missing / dead / unknown → новый временный email и новый триал
+        log.info("%s: статус=%s — обновляем", name, verdict)
         if refresh_provider(name, cfg):
             refreshed_any = True
 
