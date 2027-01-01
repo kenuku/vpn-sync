@@ -1,12 +1,25 @@
-import re
+"""Browser-based VPN provider driver (Playwright).
+
+Originally hardwired for Chik-Chirik; now fully config-driven so any
+"driver": "browser" provider in config.PROVIDERS can reuse it. All
+provider-specific strings (subscription host, button texts, cabinet URL)
+come from the provider config — see config.py for the field list.
+
+The public interface used by run_trial.py is BrowserDriver at the bottom
+of this file: register() → message_predicate()/confirm_from_message() →
+finish().
+"""
 import html
 import logging
+import re
+
 from playwright.sync_api import sync_playwright
+
+from temp_mail import CODE_RE, has_code
 
 log = logging.getLogger(__name__)
 
-# Берём ссылку подписки целиком и аккуратно срезаем хвостовые кавычки/скобки/HTML-мусор
-SUB_RE = re.compile(r'https?://sub\.chik-chirikvpn\.com/[A-Za-z0-9_\-./?=&%]+')
+# Хвостовые кавычки/скобки/HTML-мусор, которые Site иногда приклеивает к ссылке
 TRAILING_JUNK_RE = re.compile(r'["\'<>\\)\]},;]+$')
 
 
@@ -16,6 +29,16 @@ class VPNProvider:
         self.sel = cfg["selectors"]
         self.name = cfg["name"].replace(" ", "_").lower()
         self.headless = headless
+        self.sub_host = cfg.get("sub_host", "")
+        self.capture_hosts = cfg.get("capture_hosts", [])
+        self.trial_button_text = cfg.get("trial_button_text", "")
+        self.connect_button_text = cfg.get("connect_button_text", "")
+        self.active_indicators = cfg.get("active_indicators", [])
+        self.cabinet_url = cfg.get("cabinet_url", "")
+        # Берём ссылку подписки целиком и аккуратно срезаем хвостовой мусор
+        self.sub_re = re.compile(
+            r'https?://' + re.escape(self.sub_host) + r'/[A-Za-z0-9_\-./?=&%]+'
+        )
         self._pw = None
         self._browser = None
         self._page = None
@@ -41,9 +64,9 @@ class VPNProvider:
     def _on_response(self, response):
         try:
             url = response.url or ""
-            if "chik-chirikvpn.com" in url or "sub.chik-chirikvpn.com" in url:
+            if any(h in url for h in self.capture_hosts):
                 txt = response.text()
-                if txt and "sub.chik-chirikvpn.com" in txt:
+                if txt and self.sub_host and self.sub_host in txt:
                     self._captured.append(txt)
         except Exception:
             pass
@@ -122,10 +145,10 @@ class VPNProvider:
             re.sub(r"<[^>]+>", " ", s),
         ]
         for cand in candidates:
-            m = SUB_RE.search(cand)
+            m = self.sub_re.search(cand)
             if m:
                 url = self._normalize_sub(m.group(0))
-                if len(url) > len("https://sub.chik-chirikvpn.com/"):
+                if len(url) > len(f"https://{self.sub_host}/"):
                     return url
         return None
 
@@ -177,24 +200,19 @@ class VPNProvider:
     def _has_active_tariff(self) -> bool:
         try:
             txt = self._page.locator("body").inner_text(timeout=3000)
-            return (
-                ("дня осталось" in txt)
-                or ("дней осталось" in txt)
-                or ("Действует до" in txt)
-                or ("Ссылка на подписку" in txt)
-            )
+            return any(ind in txt for ind in self.active_indicators)
         except Exception:
             return False
 
     def _js_click_trial(self):
         try:
-            clicked = self._page.evaluate("""() => {
+            clicked = self._page.evaluate("""(needle) => {
                 const els = Array.from(document.querySelectorAll('button, a, [role=button], div[onclick]'));
                 const el = els.find(e => {
                     const r = e.getBoundingClientRect();
                     if (r.width === 0 || r.height === 0) return false;
                     const t = (e.innerText || '').toLowerCase();
-                    return t.includes('попробовать бесплатно');
+                    return t.includes(needle);
                 });
                 if (el) {
                     el.scrollIntoView({block: 'center'});
@@ -202,7 +220,7 @@ class VPNProvider:
                     return (el.innerText || '').trim().slice(0, 60);
                 }
                 return null;
-            }""")
+            }""", self.trial_button_text)
             if clicked:
                 log.info("JS clicked: %s", clicked.replace("\n", " / "))
             return clicked
@@ -227,66 +245,66 @@ class VPNProvider:
     def get_subscription(self) -> str:
         self._page.wait_for_timeout(3000)
 
-        if "chik" in self.name:
+        key = self._extract_key()
+        if key:
+            return key
+
+        if not self._has_active_tariff():
+            self._activate_trial()
+
+        for attempt in range(15):
             key = self._extract_key()
             if key:
                 return key
 
-            if not self._has_active_tariff():
+            # Закрываем боковое окно и пробуем открыть экран с «Подключить VPN»
+            if attempt in (1, 5, 9):
+                try:
+                    self._page.evaluate("""(connectText) => {
+                        const btns = Array.from(document.querySelectorAll('button, a, [role=button]'));
+                        const closeBtn = btns.find(b =>
+                            (b.innerText || '').trim() === '×' ||
+                            (b.getAttribute('aria-label') || '').toLowerCase().includes('close')
+                        );
+                        if (closeBtn) closeBtn.click();
+                        const connectBtn = btns.find(b =>
+                            (b.innerText || '').toLowerCase().includes(connectText)
+                        );
+                        if (connectBtn) {
+                            connectBtn.scrollIntoView({block: 'center'});
+                            connectBtn.click();
+                        }
+                    }""", self.connect_button_text)
+                    self._page.wait_for_timeout(2000)
+                except Exception:
+                    pass
+
+            if attempt in (3, 7) and not self._has_active_tariff():
                 self._activate_trial()
 
-            for attempt in range(15):
-                key = self._extract_key()
-                if key:
-                    return key
+            if attempt == 10 and self._has_active_tariff() and self.cabinet_url:
+                try:
+                    log.info("%s: перезагружаем кабинет...", self.name)
+                    self._page.goto(
+                        self.cabinet_url,
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
+                    self._page.wait_for_timeout(4000)
+                except Exception:
+                    pass
 
-                # Закрываем боковое окно и пробуем открыть экран с «Подключить VPN»
-                if attempt in (1, 5, 9):
-                    try:
-                        self._page.evaluate("""() => {
-                            const btns = Array.from(document.querySelectorAll('button, a, [role=button]'));
-                            const closeBtn = btns.find(b =>
-                                (b.innerText || '').trim() === '×' ||
-                                (b.getAttribute('aria-label') || '').toLowerCase().includes('close')
-                            );
-                            if (closeBtn) closeBtn.click();
-                            const connectBtn = btns.find(b =>
-                                (b.innerText || '').toLowerCase().includes('подключить vpn')
-                            );
-                            if (connectBtn) {
-                                connectBtn.scrollIntoView({block: 'center'});
-                                connectBtn.click();
-                            }
-                        }""")
-                        self._page.wait_for_timeout(2000)
-                    except Exception:
-                        pass
-
-                if attempt in (3, 7) and not self._has_active_tariff():
-                    self._activate_trial()
-
-                if attempt == 10 and self._has_active_tariff():
-                    try:
-                        log.info("Chik: перезагружаем кабинет...")
-                        self._page.goto(
-                            "https://chik-chirikvpn.com/cabinet",
-                            wait_until="domcontentloaded",
-                            timeout=30000,
-                        )
-                        self._page.wait_for_timeout(4000)
-                    except Exception:
-                        pass
-
-                log.info("Chik: ждём ссылку... (%d)", attempt + 1)
-                self._page.wait_for_timeout(3000)
+            log.info("%s: ждём ссылку... (%d)", self.name, attempt + 1)
+            self._page.wait_for_timeout(3000)
 
         html_dump = self._page.content()
         with open(f"debug_{self.name}_cabinet.html", "w", encoding="utf-8") as f:
             f.write(html_dump)
 
-        snippets = re.findall(r'.{0,60}sub\.chik-chirikvpn\.com.{0,60}', html_dump)
-        if snippets:
-            log.info("Найдены фрагменты с sub.chik-chirikvpn.com: %s", snippets[:5])
+        if self.sub_host:
+            snippets = re.findall(r'.{0,60}' + re.escape(self.sub_host) + r'.{0,60}', html_dump)
+            if snippets:
+                log.info("Найдены фрагменты с %s: %s", self.sub_host, snippets[:5])
 
         raise RuntimeError("Ключ подписки не найден. См. debug_*_cabinet.html")
 
@@ -295,3 +313,33 @@ class VPNProvider:
             self._browser.close()
         if self._pw:
             self._pw.stop()
+
+
+class BrowserDriver:
+    """Driver interface for run_trial.py, wrapping the Playwright flow.
+
+    Lifecycle: register(email) → wait for the email → confirm_from_message(msg)
+    → finish() returns the subscription URL.
+    """
+
+    def __init__(self, cfg: dict, headless=True):
+        self.vpn = VPNProvider(cfg, headless=headless)
+
+    def register(self, email: str):
+        self.vpn.register(email)
+
+    @staticmethod
+    def message_predicate(msg) -> bool:
+        return has_code(msg)
+
+    def confirm_from_message(self, msg):
+        m = CODE_RE.search(msg.get("text") or "")
+        if not m:
+            raise RuntimeError("В письме нет числового кода подтверждения")
+        self.vpn.confirm(m.group(1))
+
+    def finish(self) -> str:
+        return self.vpn.get_subscription()
+
+    def close(self):
+        self.vpn.close()

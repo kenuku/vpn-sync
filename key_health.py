@@ -73,6 +73,40 @@ def fetch_panel_state(sub_url: str, attempts: int = 3, retry_delay: int = 10):
     return None
 
 
+def check_url_reachable(sub_url: str, attempts: int = 3, retry_delay: int = 10) -> str:
+    """Слабый health-сигнал для провайдеров без публичной страницы статуса.
+
+    Устойчивые сетевые ошибки / HTTP 5xx после всех попыток → 'dead'.
+    Всё остальное → 'unknown': доступность страницы не доказывает
+    работоспособность ключа (см. docstring модуля — 200 у Chik-Chirik
+    отдаётся и для отключённых trial-аккаунтов), но и «мертвым» без
+    панель-данных ключ объявлять нельзя.
+    """
+    if not sub_url.lower().startswith(("http://", "https://")):
+        # Не-HTTP ключ (vless:// и т.п.) — по URL не проверяем в принципе
+        return "unknown"
+
+    last_err = "unknown error"
+    for attempt in range(1, attempts + 1):
+        try:
+            r = httpx.get(sub_url, headers=BROWSER_HEADERS, timeout=20.0,
+                          follow_redirects=True)
+            if r.status_code < 500:
+                # Страница отвечает — живость без авторизованной панели
+                # не утверждаем, но и не мёртвим ключ
+                return "unknown"
+            last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        log.warning("key health (%s): попытка %d/%d не удалась: %s",
+                    sub_url[:60], attempt, attempts, last_err)
+        if attempt < attempts:
+            time.sleep(retry_delay)
+    log.error("key health (%s): недоступен после %d попыток (%s)",
+              sub_url[:60], attempts, last_err)
+    return "dead"
+
+
 def evaluate_key_state(state) -> str:
     """Вернуть 'alive' | 'dead' | 'unknown' по состоянию панели."""
     if state is None:
@@ -122,3 +156,87 @@ def evaluate_key_state(state) -> str:
         pass
 
     return "alive"
+
+
+# --------------------------------------------------------------------- #
+# Паром (parom.cc)
+# --------------------------------------------------------------------- #
+# Ссылка-подписка проверяется без входа, по двум публичным сигналам
+# (проверено live 2027-01-01):
+#   * Clash UA → 200 + заголовок Subscription-Userinfo: expire=<unix ts>
+#     (заголовок точно совпадает с реальным концом триал-периода);
+#   * браузерный UA → 200-публичная страница «Пробный период активен
+#     ещё N дней» или 404 «Подписка не найдена».
+# Неверный/истёкший ключ → 404 (браузер) или 502 (Clash); 5xx и сетевые
+# ошибки неоднозначны (может быть авария провайдера) → "unknown",
+# решение об обновлении принимает cooldown провайдера.
+
+CLASH_HEADERS = {
+    "User-Agent": "clash-verge/v1.5.0",
+    "Accept": "*/*",
+}
+
+PAROM_EXPIRE_RE = re.compile(r"expire=(\d+)")
+PAROM_NOT_FOUND_RE = re.compile(r"Подписка не найдена")
+PAROM_ACTIVE_RE = re.compile(
+    r"Пробный период активен|Подписка активна|активен ещё", re.I)
+PAROM_EXPIRED_RE = re.compile(
+    r"Пробный период (закончен|закончился|истёк|истек)|"
+    r"подписка истекла|срок действия истёк|срок истёк|не активна", re.I)
+
+
+def _parom_probe_once(sub_url: str):
+    """Один проход обоих проб: "alive"/"dead" или None (неоднозначно)."""
+    # 1) машиночитаемый сигнал: expire-заголовок для Clash UA
+    try:
+        r = httpx.get(sub_url, headers=CLASH_HEADERS, timeout=20.0)
+        if r.status_code == 200:
+            m = PAROM_EXPIRE_RE.search(r.headers.get("subscription-userinfo", ""))
+            if m:
+                dt = datetime.fromtimestamp(int(m.group(1)), timezone.utc)
+                if dt <= datetime.now(timezone.utc):
+                    log.info("key health (parom): подписка истекла %s", dt)
+                    return "dead"
+                log.info("key health (parom): активна до %s", dt)
+                return "alive"
+        elif r.status_code == 404:
+            return "dead"
+    except Exception as e:
+        log.warning("key health (parom): Clash-проба не удалась: %s", e)
+
+    # 2) публичная страница для браузерного UA
+    try:
+        r = httpx.get(sub_url, headers=BROWSER_HEADERS, timeout=20.0,
+                      follow_redirects=True)
+        if r.status_code == 404:
+            return "dead"
+        if r.status_code == 200:
+            if PAROM_NOT_FOUND_RE.search(r.text):
+                log.info("key health (parom): страница говорит «подписка не найдена»")
+                return "dead"
+            if PAROM_EXPIRED_RE.search(r.text):
+                log.info("key health (parom): страница говорит об истечении подписки")
+                return "dead"
+            if PAROM_ACTIVE_RE.search(r.text):
+                return "alive"
+    except Exception as e:
+        log.warning("key health (parom): проб страницы не удалась: %s", e)
+    return None
+
+
+def evaluate_parom_key(sub_url: str, attempts: int = 2,
+                       retry_delay: int = 5) -> str:
+    """Вердикт здоровья ссылки-подписки Парома: alive/dead/unknown.
+
+    "unknown" — только если оба проба неоднозначны (5xx/сеть/изменилась
+    страница); решение об обновлении при этом принимает cooldown.
+    """
+    for attempt in range(1, attempts + 1):
+        verdict = _parom_probe_once(sub_url)
+        if verdict:
+            return verdict
+        if attempt < attempts:
+            time.sleep(retry_delay)
+    log.warning("key health (parom): нет однозначного сигнала после %d попыток",
+                attempts)
+    return "unknown"

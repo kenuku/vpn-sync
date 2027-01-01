@@ -3,13 +3,44 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Fallback temp-mail backend for providers without an explicit "mail_backend".
 TEMP_MAIL_BACKEND = os.getenv("TEMP_MAIL_BACKEND", "mailtm")
+
 KEYS_DIR = "keys"
+SUBSCRIPTIONS_DIR = "subscriptions"
 SUBSCRIPTION_FILE = "subscription.txt"
+
+# Registry of VPN providers — the single place to add a new provider.
+#
+# Common fields:
+#   name                    human-readable name
+#   driver                  "browser" (Playwright + selectors) or "api" (pure HTTP)
+#   enabled                 False to skip the provider entirely
+#   mail_backend            temp_mail.py backend name (fallback: TEMP_MAIL_BACKEND)
+#   mail_timeout            seconds to wait for the confirmation email (default 180)
+#   refresh_cooldown_hours  min hours between refreshes when the health verdict is
+#                           "unknown" (0 = refresh on every unknown verdict, as before)
+#   valid_hosts             extra hostname substrings that mark a key as valid
+#
+# driver="browser" additionally requires:
+#   signup_url, selectors{email,submit,code_input,code_submit},
+#   sub_host, capture_hosts, trial_button_text, connect_button_text,
+#   active_indicators, cabinet_url
+#
+# driver="api" (GaykaProvider) additionally requires:
+#   api_base, site_url
+#
+# driver="parom" (ParomProvider) doesn't need email at all:
+#   mail_backend: None отключает этапы временной почты в run_trial.py
+#   (аккаунт создаёт POST /lk/signup — проверено live 2027-01-01).
+#   Опционально: signup_url, trial_url, site_url.
 
 PROVIDERS = {
     "chik_chirik": {
         "name": "Chik-Chirik VPN",
+        "driver": "browser",
+        "enabled": True,
+        "mail_backend": "guerrilla",
         "signup_url": "https://chik-chirikvpn.com/registration",
         "interval_days": 2,
         "selectors": {
@@ -18,5 +49,49 @@ PROVIDERS = {
             "code_input":  "input[autocomplete='one-time-code'], input[inputmode='numeric'], input[name*='code'], input[placeholder*='код'], input[maxlength='6'], input[maxlength='4'], input[type='tel'], input[type='number']",
             "code_submit": "button[type='submit'], button:has-text('Войти'), button:has-text('Подтвердить'), button:has-text('Продолжить')",
         },
+        "sub_host": "sub.chik-chirikvpn.com",
+        "capture_hosts": ["chik-chirikvpn.com"],
+        "trial_button_text": "попробовать бесплатно",
+        "connect_button_text": "подключить vpn",
+        "active_indicators": ["дня осталось", "дней осталось", "Действует до", "Ссылка на подписку"],
+        "cabinet_url": "https://chik-chirikvpn.com/cabinet",
+    },
+    "gayka": {
+        "name": "Gayka VPN",
+        "driver": "api",
+        "enabled": True,
+        "mail_backend": "smailpro",
+        "api_base": "https://app.gayka.me/api",
+        "site_url": "https://app.gayka.me",
+        # gayka.me rejects disposable-email domains at registration
+        # ("Disposable email addresses are not allowed" — verified live
+        # 2027-01-01): Guerrilla Mail, mail.tm, mailinator, temp-mail.org,
+        # yopmail etc. are blocked. tempmail.lol's rotating pool domains are
+        # ALSO blocked (verified live: 7v3.zombierecord.com -> 400), and
+        # free-tier pool domains are not selectable — so tempmail.lol cannot
+        # serve gayka. SmailPro (smailpro.com) hands out addresses on REAL
+        # gmail.com/outlook.com domains (pool of owned accounts), which
+        # gayka accepts (user verified a successful registration 2027-01-01).
+        # Its API needs a paid-credits key in SMAILPRO_API_KEY (GitHub
+        # secret for CI); without the key the provider is skipped.
+        "refresh_cooldown_hours": 24,  # no reliable health signal for gayka keys yet
+    },
+    "parom": {
+        "name": "Parom VPN",
+        "driver": "parom",
+        "enabled": True,
+        # Почта не нужна: POST /lk/signup (пустое тело, same-origin
+        # заголовки) анонимно создаёт аккаунт, POST /lk/trial активирует
+        # трёхдневный триал и отдаёт ссылку-подписку
+        # https://sub.parom.cc/<token> (проверено live 2027-01-01).
+        # mail_backend: None — run_trial.py пропускает этапы временной почты.
+        "mail_backend": None,
+        "signup_url": "https://parom.cc/lk/signup",
+        "trial_url": "https://parom.cc/lk/trial",
+        "valid_hosts": ["sub.parom.cc"],
+        # Сигнал здоровья достаточно хороший (sub.parom.cc: 404=dead,
+        # 200+expire=alive), но 5xx при аварии — неоднозначны → cooldown
+        # для вердикта "unknown".
+        "refresh_cooldown_hours": 12,
     },
 }

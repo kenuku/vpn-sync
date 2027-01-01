@@ -28,13 +28,15 @@ jobs:
       - name: Run trials
         env:
           TEMP_MAIL_BACKEND: mailtm
+          TEMPMAIL_LOL_API_KEY: "***…KEY }}"
+          SMAILPRO_API_KEY: ${{ secrets.SMAILPRO_API_KEY }}
         run: python run_trial.py
 
       - name: Commit
         run: |
           git config user.name "vpn-trial-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add keys/ subscription.txt 2>/dev/null || true
+          git add keys/ subscriptions/ subscription.txt 2>/dev/null || true
           git diff --cached --quiet && echo "no changes" && exit 0
           git commit -m "refresh trials $(date -u +%F)"
           git pull --rebase --autostash origin HEAD || true
