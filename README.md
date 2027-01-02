@@ -17,6 +17,7 @@ GitHub Actions bot, который заводит бесплатные trial-п�
 | Parom VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/parom.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/parom.txt |
 | Nexel VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/nexel.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/nexel.txt |
 | 3Apes VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/apes.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/apes.txt |
+| GRANA VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/grana.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/grana.txt |
 
 Общий (все провайдеры сразу):
 https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
@@ -26,7 +27,8 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
 - `config.py` — **реестр провайдеров** (`PROVIDERS`): единственное место, куда
   добавляется новый провайдер. Поля: `driver` (`browser` — Playwright+селекторы,
   `api` — чистый HTTP, `parom` — чистый HTTP без email, `nexel` — чистый HTTP
-  email+код, `apes` — чистый HTTP email+пароль+код+proof-of-work), `mail_backend`
+  email+код, `apes` — чистый HTTP email+пароль+код+proof-of-work,
+  `grana` — чистый HTTP, короткий 3-часовой триал без чтения почты), `mail_backend`
   (`None` = почта не нужна), `enabled`, `selectors`/`api_base` и т.д.
 - `run_trial.py` — оркестратор: health-вердикт ключа → при необходимости новый
   триал через драйвер → сборка `subscriptions/<provider>.txt` + общего
@@ -40,10 +42,13 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
 - `nexel_provider.py` — api-драйвер для Nexel VPN (вход по email + код).
 - `apes_provider.py` — api-драйвер для 3Apes VPN (email + пароль + код +
   proof-of-work перед триалом).
+- `grana_provider.py` — api-драйвер для GRANA VPN (случайный gmail.com-адрес,
+  короткий 3-часовой триал без чтения почты; одноразовые домены сайт отклоняет).
 - `key_health.py` — проверка ключей: для Chik-Chirik, Nexel и 3Apes — страница
   статуса панели (`data-panel`), для Parom — публичные сигналы ссылки-
-  подписки sub.parom.cc (404 / expire-заголовок), для остальных — слабая
-  проверка доступности URL.
+  подписки sub.parom.cc (404 / expire-заголовок), для GRANA — реальный vs
+  stub sing-box конфиг + заголовок subscription-userinfo на sub.thegranat.com,
+  для остальных — слабая проверка доступности URL.
 
 ## Провайдеры и их особенности
 
@@ -150,6 +155,39 @@ Clash-UA всегда содержит только заглушку-прокс�
 поддерживается!» — и у активной подписки тоже, поэтому единственный
 достоверный сигнал — data-panel.
 
+### GRANA VPN (driver=grana)
+Регистрация на thegranat.com по случайному gmail.com-адресу + случайному
+паролю (`mail_backend: None` — почту читать не нужно; драйвер сам генерирует
+адрес 18 символов @ gmail.com). Кабинет — одностраничное приложение с
+инлайн-JS; форма API проверена по его коду и живым запросам:
+`POST /api/mobile/auth` {email, password, register: true, trial: true} →
+Bearer-токен → `GET /api/auth/me` → subscription.sub_url — ссылка-подписка
+`https://sub.thegranat.com/<token>` (запасной хост sub.granavpn.com; кабинет
+сам подменяет хосты местами). Ссылку-подтверждение драйвер не читает и не
+переходит по ней.
+
+**Триал:** короткий — 3 часа / 80 ГБ (проверено живьём: заголовок
+subscription-userinfo отдаёт честный expire ≈ +3 ч от регистрации). Полный
+триал (~2 дня) требует подтверждения почты на реальном домене — сознательно
+не используется: бот просто обновляет короткий триал примерно раз в 3 часа.
+thegranat.com отклоняет одноразовые домены на регистрации («Одноразовая почта
+не подходит — укажите свою обычную: Gmail, Mail.ru, Яндекс и т.п.» — проверено
+живьём 2027-01-02), поэтому драйвер использует только настоящие gmail.com
+адреса. Без карты; капчи и proof-of-work у сайта нет вообще.
+
+Health-check — НЕ data-panel (у thegranat его нет: браузерному UA 404
+«not found» и у истёкшего, и у мусорного ключа). Вместо этого сигнал — сам
+sing-box конфиг по «приложенческому» UA (Clash и подобные — проверено живьём):
+реальные серверы (86+ vless «🇪🇺 Автовыбор») = «alive», заглушка (~450 Б,
+vless 127.0.0.1:1, нулевой uuid) = «dead» — это и есть сигнал истечения
+thegranat. При наличии заголовка subscription-userinfo (он появляется через
+несколько минут после регистрации) дополнительно проверяются expire/трафик;
+его отсутствие сразу после регистрации живость не отменяет. Хост троттлит
+частые запросы (серия проб → ConnectTimeout), поэтому при сетевых ошибках
+вердикт «unknown» (решение об обновлении принимает cooldown), а не «dead».
+Проверено живьём 2027-01-02: свежий 3-часовой ключ → «alive», истёкший
+пример → «dead».
+
 ## Как добавить провайдера
 
 1. Добавить запись в `PROVIDERS` в `config.py`.
@@ -158,10 +196,15 @@ Clash-UA всегда содержит только заглушку-прокс�
 3. Если драйвер `api` — написать модуль с интерфейсом
    `register(email)` / `message_predicate(msg)` / `confirm_from_message(msg)` /
    `finish() -> sub_url` / `close()` (образцы — `gayka_provider.py`,
-   `nexel_provider.py`, `apes_provider.py`) и зарегистрировать его в `DRIVERS` в `run_trial.py`.
+   `nexel_provider.py`, `apes_provider.py`, `grana_provider.py`) и
+   зарегистрировать его в `DRIVERS` в `run_trial.py`.
    Если провайдеру не нужна почта — `mail_backend: None` в конфиге и
-   `register(None)` в драйвере (образец — `parom_provider.py`). Если у
+   `register(None)` в драйвере (образцы — `parom_provider.py`,
+   `grana_provider.py`). Если у
    провайдера есть публичная страница статуса с `data-panel` — добавить
-   драйвер в ветку `("browser", "nexel", "apes")` в `key_verdict`.
+   драйвер в ветку `("browser", "nexel", "apes")` в `key_verdict`; если
+   вместо неё есть свои сигналы у самой ссылки-подписки — отдельная ветка
+   в `key_verdict` + функция в `key_health.py` (образец — grana →
+   `evaluate_grana_key`).
 4. При необходимости — добавить хосты подписки в `valid_hosts`, чтобы
    `is_valid_key` не отбрасывал ключи.

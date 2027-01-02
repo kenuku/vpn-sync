@@ -48,6 +48,17 @@ SUBSCRIPTION_FILE = "subscription.txt"
 # чиховский data-panel на sub.3apes.pro (браузерный UA ОБЯЗАТЕЛЬНО с
 # Accept: text/html, иначе 502).
 
+# driver="grana" (GranaProvider) — чистый HTTP, КОРОТКИЙ триал на 3 часа
+# БЕЗ подтверждения почты: драйвер сам генерирует случайный gmail.com-
+# адрес (thegranat.com блокирует одноразовые домены, но gmail.com
+# пропускает — live 2027-01-02), регистрация сразу запускает триал,
+# ссылка-подписка из GET /api/auth/me -> subscription.sub_url.
+# mail_backend: None — почтовый backend не нужен (письмо-подтверждение не
+# читается, SMAILPRO_API_KEY не требуется). Полный триал (~2 дня) требует
+# подтверждения ящика на реальном домене — сознательно не используется.
+# Здоровье — реальный vs stub sing-box конфиг + заголовок
+# subscription-userinfo на sub.thegranat.com (см. evaluate_grana_key).
+
 PROVIDERS = {
     "chik_chirik": {
         "name": "Chik-Chirik VPN",
@@ -125,6 +136,29 @@ PROVIDERS = {
         # (userStatus EXPIRED и т.п.), сигнал надёжен → cooldown для
         # "unknown" не нужен (как у chik): обновляем при каждом unknown.
     },
+    "grana": {
+        "name": "GRANA VPN",
+        "driver": "grana",
+        "enabled": True,
+        # Короткий триал на 3 часа БЕЗ подтверждения почты (решение
+        # пользователя 2027-01-02): драйвер сам генерирует случайный
+        # gmail.com-адрес (thegranat.com отклоняет одноразовые домены —
+        # «Одноразовая почта не подходит…» — но gmail.com пропускает,
+        # проверено live 2027-01-02). Письмо-подтверждение не читается,
+        # поэтому mail_backend: None — SMAILPRO_API_KEY не нужен и CI
+        # гоняет провайдера без секретов.
+        "mail_backend": None,
+        "site_url": "https://thegranat.com",
+        "valid_hosts": ["sub.thegranat.com", "sub.granavpn.com"],
+        # Триал: ~3 часа / 80 ГБ (по live-ключу), без карты; капчи и
+        # proof-of-work у сайта нет. Здоровье — НЕ data-panel (её у
+        # thegranat нет: 404 «not found» браузерному UA), а реальный vs
+        # stub sing-box конфиг + заголовок subscription-userinfo на
+        # sub.thegranat.com; хост троттлит частые запросы → cooldown для
+        # вердикта "unknown" (dead → обновление сразу, без cooldown).
+        "refresh_cooldown_hours": 3,
+    },
+
     "apes": {
         "name": "3Apes VPN",
         "driver": "apes",

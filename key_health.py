@@ -269,3 +269,116 @@ def evaluate_parom_key(sub_url: str, attempts: int = 2,
     log.warning("key health (parom): нет однозначного сигнала после %d попыток",
                 attempts)
     return "unknown"
+
+
+# --------------------------------------------------------------------- #
+# GRANA (thegranat.com / sub.thegranat.com)
+# --------------------------------------------------------------------- #
+# Страницы статуса (data-panel) у thegranat НЕТ: браузерный UA получает
+# 404 «not found» и у истёкшего, и у мусорного ключа (проверено live
+# 2027-01-02). Вместо этого сигнал — сам sing-box JSON, который
+# ссылка-подписка отдаёт «приложенческим» UA (clash/sing-box/happ/
+# karing/v2rayng — проверено live):
+#   * живой ключ → 200 + реальный конфиг (~170–178 КБ, 86+ vless-серверов
+#     «🇪🇺 Автовыбор»); заголовок subscription-userinfo обычно присутствует
+#     (expire честный: +3 ч у короткого триала, ~2 сут у полного — live),
+#     но сразу после регистрации может ещё не быть;
+#   * истёкший ключ → 200 + заглушка ~450 Б (vless 127.0.0.1:1, нулевой
+#     uuid, remarks «Лимит устройств: 2…»).
+# Вердикт: заглушка = dead (конфиг и есть продукт; заголовок — вторичная
+# метаданные); реальный конфиг = alive (при наличии заголовка дополнительно
+# проверяем expire/трафик). Хост троттлит частые запросы (серия проб →
+# ConnectTimeout), поэтому сетевые ошибки/5xx — «unknown» (решение
+# принимает cooldown), а не «dead».
+
+GRANA_STUB_ADDRESSES = {"", "127.0.0.1", "0.0.0.0", "::1", "localhost"}
+
+
+def _grana_config_is_stub(body: str) -> bool:
+    """True, если в sing-box JSON нет ни одного реального vless-сервера."""
+    try:
+        cfg = json.loads(body)
+    except ValueError:
+        return True
+    if not isinstance(cfg, list):
+        return True
+    for entry in cfg:
+        for ob in (entry or {}).get("outbounds") or []:
+            if ob.get("protocol") != "vless":
+                continue
+            for v in ((ob.get("settings") or {}).get("vnext")) or []:
+                addr = str(v.get("address") or "").strip()
+                if addr and addr not in GRANA_STUB_ADDRESSES:
+                    return False
+    return True
+
+
+def evaluate_grana_key(sub_url: str, attempts: int = 3,
+                       retry_delay: int = 10) -> str:
+    """Вердикт здоровья ссылки-подписки GRANA: alive/dead/unknown.
+
+    Сигнал — сам sing-box конфиг по Clash UA: реальные серверы = alive,
+    заглушка (127.0.0.1, нулевой uuid) = dead. При наличии заголовка
+    subscription-userinfo дополнительно проверяем expire/трафик (expire
+    честный и для короткого 3-часового, и для полного триала — проверено
+    live). Сетевые ошибки/5xx → «unknown» (хост троттлит — не объявляем
+    ключ мёртвым вслепую).
+    """
+    last_err = "unknown error"
+    for attempt in range(1, attempts + 1):
+        try:
+            r = httpx.get(sub_url, headers=CLASH_HEADERS, timeout=20.0,
+                          follow_redirects=True)
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            log.warning("key health (grana): попытка %d/%d не удалась: %s",
+                        attempt, attempts, last_err)
+            if attempt < attempts:
+                time.sleep(retry_delay)
+            continue
+        if r.status_code == 404:
+            log.info("key health (grana): 404 — ключ не найден")
+            return "dead"
+        if r.status_code != 200:
+            last_err = f"HTTP {r.status_code}"
+            log.warning("key health (grana): попытка %d/%d: %s",
+                        attempt, attempts, last_err)
+            if attempt < attempts:
+                time.sleep(retry_delay)
+            continue
+        fields = {k: int(v) for k, v in
+                  re.findall(r"(\w+)=(\d+)",
+                             r.headers.get("subscription-userinfo", "") or "")}
+        stub = _grana_config_is_stub(r.text)
+        if stub:
+            # Заглушка = ни одного реального vless-сервера = мёртв. Это
+            # сигнал истечения thegranat (live: у истёкшего ключа ~450 Б
+            # заглушка с 127.0.0.1). Заголовок userinfo, если он есть, —
+            # вторичная метаданные; продукт — конфиг.
+            log.info("key health (grana): конфиг — заглушка, ключ мёртв")
+            return "dead"
+        # Реальный конфиг = подписка работает. Заголовок (если есть) лишь
+        # дополнительно проверяет expire/трафик; его отсутствие сразу
+        # после регистрации живость не отменяет.
+        if fields:
+            expire = fields.get("expire")
+            if expire is not None:
+                dt = datetime.fromtimestamp(expire, timezone.utc)
+                if dt <= datetime.now(timezone.utc):
+                    log.info("key health (grana): подписка истекла %s", dt)
+                    return "dead"
+            download = fields.get("download", 0)
+            total = fields.get("total", 0)
+            if total and download >= total:
+                log.info("key health (grana): трафик исчерпан (%s/%s байт)",
+                         download, total)
+                return "dead"
+            log.info("key health (grana): активна (userinfo=%s)",
+                     r.headers.get("subscription-userinfo"))
+        else:
+            log.info("key health (grana): активна (реальный конфиг, без "
+                     "userinfo-заголовка)")
+        return "alive"
+    log.error("key health (grana): нет сигнала после %d попыток (%s)",
+              attempts, last_err)
+    return "unknown"

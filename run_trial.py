@@ -4,7 +4,8 @@
   2. при необходимости — новый временный email и новый триал через драйвер
      провайдера ("browser" = Playwright, "api" = чистый HTTP,
      "parom" = чистый HTTP без email, "nexel" = чистый HTTP email+код,
-     "apes" = чистый HTTP email+пароль+код+proof-of-work),
+     "apes" = чистый HTTP email+пароль+код+proof-of-work,
+     "grana" = чистый HTTP, короткий 3-часовой триал без чтения почты),
   3. объединение валидных ключей в subscriptions/<provider>.txt (per-provider,
      base64) и общий subscription.txt (base64-морг из всех ключей).
 
@@ -22,13 +23,15 @@ from datetime import datetime, timezone
 from config import (PROVIDERS, TEMP_MAIL_BACKEND, KEYS_DIR,
                     SUBSCRIPTIONS_DIR, SUBSCRIPTION_FILE)
 from key_health import (check_url_reachable, evaluate_key_state,
-                        evaluate_parom_key, fetch_panel_state)
+                        evaluate_grana_key, evaluate_parom_key,
+                        fetch_panel_state)
 from temp_mail import get_mail_client, required_env
 from vpn_provider import BrowserDriver
 from gayka_provider import GaykaProvider
 from parom_provider import ParomProvider
 from nexel_provider import NexelProvider
 from apes_provider import ApesProvider
+from grana_provider import GranaProvider
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +41,7 @@ DRIVERS = {
     "parom": ParomProvider,
     "nexel": NexelProvider,
     "apes": ApesProvider,
+    "grana": GranaProvider,
 }
 
 
@@ -144,10 +148,11 @@ def refresh_provider(name: str, cfg: dict) -> bool:
     mail = None
     try:
         if backend is None:
-            # Провайдер без почты (Parom): register() сам создаёт аккаунт
-            # и активирует триал — временная почта не нужна.
-            # None безопасен: ветка достижима только при mail_backend=None,
-            # а он есть лишь у parom-драйвера (register(email=None)).
+            # Провайдер без почты (Parom, Grana): register() сам создаёт
+            # аккаунт и активирует триал — временная почта не нужна.
+            # None безопасен: ветка достижима только при mail_backend=None
+            # (parom — register(email=None); grana — register(None), драйвер
+            # сам генерирует случайный gmail-адрес).
             driver.register(None)  # type: ignore
         else:
             mail = get_mail_client(backend)
@@ -195,6 +200,13 @@ def key_verdict(name: str, cfg: dict) -> str:
         # Публичные сигналы самой ссылки-подписки sub.parom.cc
         # (404 «Подписка не найдена» = dead; 200 + expire-заголовок = alive)
         return evaluate_parom_key(url)
+    if cfg.get("driver") == "grana":
+        # У thegranat.com нет data-panel (браузерному UA — 404 «not
+        # found»); сигнал — сам sing-box конфиг по Clash UA: реальные
+        # серверы = alive, заглушка = dead; заголовок subscription-userinfo
+        # (если есть) дополнительно проверяет expire/трафик (проверено
+        # live 2027-01-02, в т.ч. короткий 3-часовой триал)
+        return evaluate_grana_key(url)
     # Прочие драйверы: публичного статус-пейджа нет — только слабая
     # проверка доступности URL
     return check_url_reachable(url)
