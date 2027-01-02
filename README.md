@@ -16,6 +16,7 @@ GitHub Actions bot, который заводит бесплатные trial-п�
 | Gayka VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/gayka.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/gayka.txt |
 | Parom VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/parom.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/parom.txt |
 | Nexel VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/nexel.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/nexel.txt |
+| 3Apes VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/apes.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/apes.txt |
 
 Общий (все провайдеры сразу):
 https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
@@ -24,7 +25,8 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
 
 - `config.py` — **реестр провайдеров** (`PROVIDERS`): единственное место, куда
   добавляется новый провайдер. Поля: `driver` (`browser` — Playwright+селекторы,
-  `api` — чистый HTTP, `parom` — чистый HTTP без email), `mail_backend`
+  `api` — чистый HTTP, `parom` — чистый HTTP без email, `nexel` — чистый HTTP
+  email+код, `apes` — чистый HTTP email+пароль+код+proof-of-work), `mail_backend`
   (`None` = почта не нужна), `enabled`, `selectors`/`api_base` и т.д.
 - `run_trial.py` — оркестратор: health-вердикт ключа → при необходимости новый
   триал через драйвер → сборка `subscriptions/<provider>.txt` + общего
@@ -36,7 +38,9 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
 - `gayka_provider.py` — api-драйвер для Gayka VPN.
 - `parom_provider.py` — драйвер без почты для Parom VPN.
 - `nexel_provider.py` — api-драйвер для Nexel VPN (вход по email + код).
-- `key_health.py` — проверка ключей: для Chik-Chirik и Nexel — страница
+- `apes_provider.py` — api-драйвер для 3Apes VPN (email + пароль + код +
+  proof-of-work перед триалом).
+- `key_health.py` — проверка ключей: для Chik-Chirik, Nexel и 3Apes — страница
   статуса панели (`data-panel`), для Parom — публичные сигналы ссылки-
   подписки sub.parom.cc (404 / expire-заголовок), для остальных — слабая
   проверка доступности URL.
@@ -115,6 +119,37 @@ Health-check — чиховский: страница подписки (брау
 подписке). Неверный ключ → 502 → «unknown», а не «dead» (502 может быть
 и аварией панели).
 
+### 3Apes VPN (driver=apes)
+Регистрация по email + случайному паролю (кабинет на Vite SPA):
+`POST /api/client/auth/email/register` → письмо «Код для регистрации в
+3Apes: NNNNNN» (6 цифр, 15 минут) → `POST .../register/confirm` →
+Bearer-токен → `GET /api/client/trial` (триал: 3 дня, 20 ГБ, 7 устройств,
+без карты) → `POST /api/client/trial` с proof-of-work →
+`GET /api/client/subscriptions` → ссылка-подписка
+`https://sub.3apes.pro/<short_uuid>`. Всё проверено живьём 2027-01-02.
+
+**Проверка «вы не робот» перед триалом** — это proof-of-work (SHA-256:
+nonce, при котором дайджест имеет 18 нулевых бит в начале), а не капча:
+свой фронтенд 3apes считает его в JS по кнопке «Я не робот», человек
+ничего не решает. Драйвер решает его сам (доли секунды) и выдерживает
+клиентскую задержку 2.1 с. Настоящие капчи сайта (Turnstile / Yandex
+SmartCaptcha, `kind: "captcha"`) при регистрации и триале не выдавались;
+если вдруг выдадут — драйвер честно падает с ошибкой (обхода нет).
+
+**Важно про почту:** 3apes принимает домены Guerrilla Mail и на
+регистрацию, и на триал (проверено живьём) — backend guerrilla, никаких
+платных ключей не нужно.
+
+Health-check — чиховский: страница подписки с браузерным UA **обязательно
+с заголовком `Accept: text/html`** (без него 3apes отвечает 502) содержит
+`data-panel` (`userStatus` ACTIVE / EXPIRED, `isActive`, `daysLeft`,
+трафик) — проверено живьём: свежий ключ → «alive», истёкший → «dead».
+Неверный ключ → 502 → «unknown». Заголовок `subscription-userinfo` у
+3apes честный (expire совпадает с датой истечения панели). Нюанс: YAML по
+Clash-UA всегда содержит только заглушку-прокси «Ваше устройство не
+поддерживается!» — и у активной подписки тоже, поэтому единственный
+достоверный сигнал — data-panel.
+
 ## Как добавить провайдера
 
 1. Добавить запись в `PROVIDERS` в `config.py`.
@@ -123,10 +158,10 @@ Health-check — чиховский: страница подписки (брау
 3. Если драйвер `api` — написать модуль с интерфейсом
    `register(email)` / `message_predicate(msg)` / `confirm_from_message(msg)` /
    `finish() -> sub_url` / `close()` (образцы — `gayka_provider.py`,
-   `nexel_provider.py`) и зарегистрировать его в `DRIVERS` в `run_trial.py`.
+   `nexel_provider.py`, `apes_provider.py`) и зарегистрировать его в `DRIVERS` в `run_trial.py`.
    Если провайдеру не нужна почта — `mail_backend: None` в конфиге и
    `register(None)` в драйвере (образец — `parom_provider.py`). Если у
    провайдера есть публичная страница статуса с `data-panel` — добавить
-   драйвер в ветку `("browser", "nexel")` в `key_verdict`.
+   драйвер в ветку `("browser", "nexel", "apes")` в `key_verdict`.
 4. При необходимости — добавить хосты подписки в `valid_hosts`, чтобы
    `is_valid_key` не отбрасывал ключи.

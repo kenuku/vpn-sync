@@ -40,6 +40,13 @@ SUBSCRIPTION_FILE = "subscription.txt"
 # /api/user/subscriptions). Проверено live 2027-01-02.
 #   Опционально: site_url. Здоровье ключа — чиховский data-panel на
 #   странице sub.nexelvpn.ru (fetch_panel_state + evaluate_key_state).
+#
+# driver="apes" (ApesProvider) — чистый HTTP: регистрация по email +
+# случайному паролю, 6-значный код, затем триал с proof-of-work
+# (SHA-256, kind "work"; настоящие капчи сайта при этом не выдаются).
+# Проверено live 2027-01-02. Опционально: site_url. Здоровье ключа —
+# чиховский data-panel на sub.3apes.pro (браузерный UA ОБЯЗАТЕЛЬНО с
+# Accept: text/html, иначе 502).
 
 PROVIDERS = {
     "chik_chirik": {
@@ -116,6 +123,23 @@ PROVIDERS = {
         # Триал: 5 дней / 100 ГБ / 1 устройство, без карты.
         # Здоровье — чиховский data-panel на странице sub.nexelvpn.ru
         # (userStatus EXPIRED и т.п.), сигнал надёжен → cooldown для
+        # "unknown" не нужен (как у chik): обновляем при каждом unknown.
+    },
+    "apes": {
+        "name": "3Apes VPN",
+        "driver": "apes",
+        "enabled": True,
+        # Регистрация (email + пароль + 6-значный код) и триал 3apes.pro
+        # принимают guerrilla-домены (проверено live 2027-01-02:
+        # регистрация → код → Bearer-токен → триал с proof-of-work →
+        # ссылка-подписка ACTIVE). Backend по умолчанию — guerrilla,
+        # никаких платных ключей не нужно.
+        "mail_backend": "guerrilla",
+        "site_url": "https://3apes.pro",
+        "valid_hosts": ["sub.3apes.pro"],
+        # Триал: 3 дня / 20 ГБ / 7 устройств, без карты.
+        # Здоровье — чиховский data-panel на странице sub.3apes.pro
+        # (userStatus ACTIVE/EXPIRED), сигнал надёжен → cooldown для
         # "unknown" не нужен (как у chik): обновляем при каждом unknown.
     },
 }
