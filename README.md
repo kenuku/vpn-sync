@@ -18,6 +18,7 @@ GitHub Actions bot, который заводит бесплатные trial-п�
 | Nexel VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/nexel.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/nexel.txt |
 | 3Apes VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/apes.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/apes.txt |
 | GRANA VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/grana.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/grana.txt |
+| VeilVPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/veilvpn.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/veilvpn.txt |
 
 Общий (все провайдеры сразу):
 https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
@@ -28,7 +29,9 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
   добавляется новый провайдер. Поля: `driver` (`browser` — Playwright+селекторы,
   `api` — чистый HTTP, `parom` — чистый HTTP без email, `nexel` — чистый HTTP
   email+код, `apes` — чистый HTTP email+пароль+код+proof-of-work,
-  `grana` — чистый HTTP, короткий 3-часовой триал без чтения почты), `mail_backend`
+  `grana` — чистый HTTP, короткий 3-часовой триал без чтения почты,
+  `veilvpn` — чистый HTTP, гостевой триал без email; два зеркала
+  подписки), `mail_backend`
   (`None` = почта не нужна), `enabled`, `selectors`/`api_base` и т.д.
 - `run_trial.py` — оркестратор: health-вердикт ключа → при необходимости новый
   триал через драйвер → сборка `subscriptions/<provider>.txt` + общего
@@ -44,11 +47,15 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
   proof-of-work перед триалом).
 - `grana_provider.py` — api-драйвер для GRANA VPN (случайный gmail.com-адрес,
   короткий 3-часовой триал без чтения почты; одноразовые домены сайт отклоняет).
+- `veilvpn_provider.py` — api-драйвер для VeilVPN (гостевой триал без email;
+  `finish()` возвращает обе ссылки-зеркала подписки построчно).
 - `key_health.py` — проверка ключей: для Chik-Chirik, Nexel и 3Apes — страница
   статуса панели (`data-panel`), для Parom — публичные сигналы ссылки-
   подписки sub.parom.cc (404 / expire-заголовок), для GRANA — реальный vs
   stub sing-box конфиг + заголовок subscription-userinfo на sub.thegranat.com,
-  для остальных — слабая проверка доступности URL.
+  для VeilVPN — реальный конфиг по Clash-UA на одном из двух зеркал
+  (get.nodecache.ru / link.veilvpn.fans), для остальных — слабая проверка
+  доступности URL.
 
 ## Провайдеры и их особенности
 
@@ -188,6 +195,34 @@ thegranat. При наличии заголовка subscription-userinfo (он 
 Проверено живьём 2027-01-02: свежий 3-часовой ключ → «alive», истёкший
 пример → «dead».
 
+### VeilVPN (driver=veilvpn)
+Регистрация на veilvpn.fans вообще без email и капчи: драйвер вызывает
+`POST /api/cab/auth/guest` {} → гостевой Bearer-токен, затем `POST /api/cab/key`
+со случайными метками `{br: 24 hex, fp: 16 hex}` (имитация браузера и
+отпечатка — триал даётся «тому же браузеру или тому же телефону в той же сети
+раз в 24 ч», поэтому метки каждый раз новые). В ответе `keys[0].subUrl`
+(основное зеркало) и `keys[0].backupSubUrl` (резервное) — **обе ссылки
+попадают в подписку** (решение пользователя 2027-01-02: клиент использует то
+зеркало, которое доступно в его сети). `mail_backend: None`, почта не нужна.
+
+**Триал:** 3 дня / 5 ГБ на гостевой аккаунт (проверено живьём: API-ответ
+`trial.days=3`, `trialGb.cap=5000000000`). Повторный триал с того же
+«браузера»/сети в течение 24 ч сайт отклоняет (`trial_repeat`), поэтому бот
+берёт свежие случайные метки и обновляется по cooldown = длине триала (72 ч),
+а не по дате.
+
+Зеркала подписки: основное `https://get.nodecache.ru/sub/<token>`, резервное
+`https://link.veilvpn.fans:8443/sub/<token>` (один и тот же токен в пути). По
+«приложенческому» UA (Clash) отдают Clash/mihomo YAML-профиль, по дефолтному
+UA — base64-список vless-ссылок. Health-check (в отличие от grana) опрашивает
+**оба зеркала**: ключ «alive», если хотя бы одно отдаёт реальный конфиг;
+«dead», если оба 404; «unknown» при сетевых ошибках/троттлинге (решение
+принимает cooldown). Заголовок subscription-userinfo у veilvpn отдаёт
+`total=0` (лимит 5 ГБ в нём не заявлен), поэтому сигнал живости — наличие
+реального конфига, а не expire-заголовка. Хосты троттлят частые запросы
+(серия проб → ConnectTimeout), поэтому при сетевых ошибках вердикт «unknown»,
+а не «dead».
+
 ## Как добавить провайдера
 
 1. Добавить запись в `PROVIDERS` в `config.py`.
@@ -206,5 +241,9 @@ thegranat. При наличии заголовка subscription-userinfo (он 
    вместо неё есть свои сигналы у самой ссылки-подписки — отдельная ветка
    в `key_verdict` + функция в `key_health.py` (образец — grana →
    `evaluate_grana_key`).
+   Провайдер может держать несколько ссылок-подписок (зеркала): `finish()`
+   возвращает их через `\n`, ключ кладётся в `keys/<provider>.txt` построчно,
+   а оркестратор (`current_key_urls`) и health опрашивают все строки
+   (образец — veilvpn → `evaluate_veilvpn_key`).
 4. При необходимости — добавить хосты подписки в `valid_hosts`, чтобы
    `is_valid_key` не отбрасывал ключи.

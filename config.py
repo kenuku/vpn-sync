@@ -59,6 +59,15 @@ SUBSCRIPTION_FILE = "subscription.txt"
 # Здоровье — реальный vs stub sing-box конфиг + заголовок
 # subscription-userinfo на sub.thegranat.com (см. evaluate_grana_key).
 
+# driver="veilvpn" (VeilvpnProvider) — чистый HTTP, гостевой триал БЕЗ email:
+# POST /api/cab/auth/guest (пустое тело) анонимно создаёт аккаунт,
+# POST /api/cab/key со случайными метками устройства (br/fp) выдаёт
+# триал-ключ — 3 дня / 5 ГБ, без email/капчи/Telegram (проверено live
+# 2027-01-02). mail_backend: None — почтовый backend не нужен. Используются
+# ОБА зеркала подписки (get.nodecache.ru + link.veilvpn.fans:8443 — решение
+# пользователя 2027-01-02): обе ссылки в keys/veilvpn.txt и в
+# subscription.txt; здоровье (evaluate_veilvpn_key) опрашивает оба.
+
 PROVIDERS = {
     "chik_chirik": {
         "name": "Chik-Chirik VPN",
@@ -175,5 +184,31 @@ PROVIDERS = {
         # Здоровье — чиховский data-panel на странице sub.3apes.pro
         # (userStatus ACTIVE/EXPIRED), сигнал надёжен → cooldown для
         # "unknown" не нужен (как у chik): обновляем при каждом unknown.
+    },
+    "veilvpn": {
+        "name": "VeilVPN",
+        "driver": "veilvpn",
+        "enabled": True,
+        # Гостевой триал БЕЗ email: POST /api/cab/auth/guest (пустое тело)
+        # анонимно создаёт аккаунт, POST /api/cab/key со случайными метками
+        # устройства (br/fp) выдаёт триал-ключ — 3 дня / 5 ГБ, без
+        # email/капчи/Telegram (проверено live 2027-01-02). mail_backend:
+        # None — почтовый backend не нужен, CI гоняет провайдера без
+        # секретов (как parom/grana).
+        "mail_backend": None,
+        "site_url": "https://veilvpn.fans",
+        # ОБА зеркала подписки (решение пользователя 2027-01-02:
+        # использовать оба): основное get.nodecache.ru + запасное
+        # link.veilvpn.fans:8443. Обе ссылки хранятся в keys/veilvpn.txt
+        # (по одной в строке) и обе попадают в subscription.txt; клиент
+        # берёт доступное с его сети зеркало.
+        "valid_hosts": ["get.nodecache.ru", "link.veilvpn.fans"],
+        # Триал: 3 дня / 5 ГБ, без карты; капчи и proof-of-work у сайта нет.
+        # Зеркала АГРЕССИВНО троттлят частые запросы -> здоровье часто
+        # «unknown» -> cooldown для вердикта «unknown» равен сроку триала
+        # (72 ч): перезапись происходит при истечении триала, без растраты
+        # триалов и без почасового спама. dead (404) -> обновление сразу,
+        # без cooldown.
+        "refresh_cooldown_hours": 72,
     },
 }

@@ -5,7 +5,9 @@
      провайдера ("browser" = Playwright, "api" = чистый HTTP,
      "parom" = чистый HTTP без email, "nexel" = чистый HTTP email+код,
      "apes" = чистый HTTP email+пароль+код+proof-of-work,
-     "grana" = чистый HTTP, короткий 3-часовой триал без чтения почты),
+     "grana" = чистый HTTP, короткий 3-часовой триал без чтения почты,
+     "veilvpn" = чистый HTTP, гостевой триал без email — ОБА зеркала
+     подписки попадают в общую подписку),
   3. объединение валидных ключей в subscriptions/<provider>.txt (per-provider,
      base64) и общий subscription.txt (base64-морг из всех ключей).
 
@@ -24,7 +26,7 @@ from config import (PROVIDERS, TEMP_MAIL_BACKEND, KEYS_DIR,
                     SUBSCRIPTIONS_DIR, SUBSCRIPTION_FILE)
 from key_health import (check_url_reachable, evaluate_key_state,
                         evaluate_grana_key, evaluate_parom_key,
-                        fetch_panel_state)
+                        evaluate_veilvpn_key, fetch_panel_state)
 from temp_mail import get_mail_client, required_env
 from vpn_provider import BrowserDriver
 from gayka_provider import GaykaProvider
@@ -32,6 +34,7 @@ from parom_provider import ParomProvider
 from nexel_provider import NexelProvider
 from apes_provider import ApesProvider
 from grana_provider import GranaProvider
+from veilvpn_provider import VeilvpnProvider
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ DRIVERS = {
     "nexel": NexelProvider,
     "apes": ApesProvider,
     "grana": GranaProvider,
+    "veilvpn": VeilvpnProvider,
 }
 
 
@@ -103,6 +107,17 @@ def current_key_url(name: str):
         return None
     with open(path, encoding="utf-8") as f:
         return f.read().strip() or None
+
+
+def current_key_urls(name: str):
+    """Все ссылки-подписки провайдера. keys/<name>.txt может быть
+    multiline (veilvpn держит два зеркала — по ссылке в строке).
+    Пустой список — ключа нет."""
+    path = f"{KEYS_DIR}/{name}.txt"
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
 
 
 def _meta_path(name: str) -> str:
@@ -186,13 +201,24 @@ def refresh_provider(name: str, cfg: dict) -> bool:
 
 def key_verdict(name: str, cfg: dict) -> str:
     """Живой ли текущий ключ провайдера: alive / dead / missing / unknown."""
-    url = current_key_url(name)
-    if url is None:
+    urls = current_key_urls(name)
+    if not urls:
         return "missing"
+    driver = cfg.get("driver")
+    if driver == "veilvpn":
+        # Оба зеркала сразу (решение пользователя 2027-01-02): здоровье
+        # опрашивает их по очереди; ключ жив, хотя бы одно зеркало отдаёт
+        # реальный конфиг.
+        valid = [u for u in urls if is_valid_key(u, cfg)]
+        if not valid:
+            log.info("%s: ключ неверного формата — обновляем", name)
+            return "dead"
+        return evaluate_veilvpn_key(valid)
+    url = urls[0]
     if not is_valid_key(url, cfg):
         log.info("%s: ключ неверного формата — обновляем", name)
         return "dead"
-    if cfg.get("driver") in ("browser", "nexel", "apes"):
+    if driver in ("browser", "nexel", "apes"):
         # Страница статуса панели с data-panel (Chik-Chirik, Nexel, 3Apes
         # и совместимые с ними панели)
         return evaluate_key_state(fetch_panel_state(url))
@@ -226,17 +252,21 @@ def merge_subscriptions():
     os.makedirs(SUBSCRIPTIONS_DIR, exist_ok=True)
     all_keys = []
     for name in PROVIDERS:
-        url = current_key_url(name)
-        if not url:
+        urls = current_key_urls(name)
+        if not urls:
             continue
-        if not is_valid_key(url, PROVIDERS[name]):
+        valid_urls = [u for u in urls if is_valid_key(u, PROVIDERS[name])]
+        if not valid_urls:
             log.warning("Пропущен некорректный ключ провайдера %s: %s",
-                        name, url[:60])
+                        name, urls[0][:60])
             continue
-        encoded = base64.b64encode(url.encode()).decode()
+        # per-provider файл: base64 списка ссылок (одна ссылка — как и
+        # раньше; veilvpn держит два зеркала — обе попадают и сюда, и в
+        # общую subscription.txt).
+        encoded = base64.b64encode("\n".join(valid_urls).encode()).decode()
         with open(f"{SUBSCRIPTIONS_DIR}/{name}.txt", "w", encoding="utf-8") as f:
             f.write(encoded + "\n")
-        all_keys.append(url)
+        all_keys.extend(valid_urls)
 
     if not all_keys:
         log.warning("Нет валидных ключей для объединения")

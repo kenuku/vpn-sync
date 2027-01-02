@@ -382,3 +382,87 @@ def evaluate_grana_key(sub_url: str, attempts: int = 3,
     log.error("key health (grana): нет сигнала после %d попыток (%s)",
               attempts, last_err)
     return "unknown"
+
+
+# --------------------------------------------------------------------- #
+# VeilVPN (veilvpn.fans — зеркала get.nodecache.ru / link.veilvpn.fans:8443)
+# --------------------------------------------------------------------- #
+# У провайдера ДВА равноценных зеркала-хоста подписки (один и тот же token
+# ключа, разные хосты) — решение пользователя 2027-01-02: использовать оба.
+# Зеркала договорены по User-Agent: Clash UA -> профиль Clash/mihomo (YAML),
+# обычный UA -> base64-список vless-ссылок (проверено live 2027-01-02).
+# Заголовок subscription-userinfo НЕ содержит поля expire (только
+# upload/download/total, причём total=0 — лимит 5 ГБ в заголовке не
+# отдаётся), поэтому сигнал истечения берём из самого конфига: реальный
+# профиль = alive, 404 = dead. Зеркала АГРЕССИВНО троттлят частые запросы
+# (серия проб -> ConnectTimeout), поэтому сетевые ошибки/5xx -> "unknown"
+# (решение принимает cooldown), а не "dead" — мёртвым вслепую ключ
+# объявлять нельзя.
+
+def _veilvpn_config_is_real(body: str) -> bool:
+    """True, если тело ответа — реальный конфиг (Clash YAML с proxies или
+    base64-список vless/vmess/trojan/ss-ссылок), а не пустая заглушка."""
+    b = (body or "").strip()
+    if not b:
+        return False
+    # профиль Clash/mihomo (Clash UA)
+    if "proxies:" in b and ("vless" in b or "type:" in b):
+        return True
+    # base64-список ссылок (обычный UA)
+    try:
+        dec = base64.b64decode(
+            b + "=" * (-len(b) % 4)).decode("utf-8", "replace")
+        if any(p in dec for p in ("vless://", "vmess://", "trojan://", "ss://")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _veilvpn_probe_once(sub_url: str):
+    """Одна проба одного зеркала: "alive"/"dead" или None (неоднозначно)."""
+    try:
+        r = httpx.get(sub_url, headers=CLASH_HEADERS, timeout=20.0,
+                      follow_redirects=True)
+    except Exception as e:
+        log.warning("key health (veilvpn): проба %s не удалась: %s",
+                    sub_url[:50], e)
+        return None
+    if r.status_code == 404:
+        log.info("key health (veilvpn): %s — 404, ключ не найден", sub_url[:50])
+        return "dead"
+    if r.status_code != 200:
+        log.warning("key health (veilvpn): %s — HTTP %s",
+                    sub_url[:50], r.status_code)
+        return None
+    if _veilvpn_config_is_real(r.text):
+        log.info("key health (veilvpn): %s — реальный конфиг", sub_url[:50])
+        return "alive"
+    # 200, но конфига нет — неоднозначно (мог истечь или временная заглушка):
+    # мёртвым вслепую не объявляем.
+    log.warning("key health (veilvpn): %s — 200 без конфига", sub_url[:50])
+    return None
+
+
+def evaluate_veilvpn_key(sub_urls) -> str:
+    """Вердикт здоровья подписки VeilVPN (список зеркал): alive/dead/unknown.
+
+    «Использовать оба зеркала» (решение пользователя 2027-01-02): опрашиваем
+    каждое по очереди. Хотя бы одно зеркало отдало реальный конфиг -> "alive"
+    (клиенту есть рабочее зеркало); ни одного конфига, но хотя бы одно
+    зеркало чётко сказало 404 -> "dead"; иначе -> "unknown" (зеркала
+    троттлят — решение об обновлении принимает cooldown провайдера).
+    """
+    if isinstance(sub_urls, str):
+        sub_urls = [sub_urls]
+    verdicts = []
+    for url in sub_urls:
+        v = _veilvpn_probe_once(url)
+        verdicts.append(v)
+        if v == "alive":
+            return "alive"  # рабочего зеркала достаточно
+    if any(v == "dead" for v in verdicts):
+        return "dead"
+    log.warning("key health (veilvpn): нет однозначного сигнала от зеркал %s",
+                verdicts)
+    return "unknown"
