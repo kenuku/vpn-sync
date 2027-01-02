@@ -176,29 +176,53 @@ CLASH_HEADERS = {
     "Accept": "*/*",
 }
 
-PAROM_EXPIRE_RE = re.compile(r"expire=(\d+)")
 PAROM_NOT_FOUND_RE = re.compile(r"Подписка не найдена")
 PAROM_ACTIVE_RE = re.compile(
     r"Пробный период активен|Подписка активна|активен ещё", re.I)
+# Мёртвые состояния (формулировки страницы подтверждены живьём 2027-01-02):
+#  * истечение триала;
+#  * device-flag: «Пробный период уже был… устройство уже получало пробный
+#    период на другом аккаунте, поэтому второй закрыт» — parom закрывает
+#    триал, если устройство уже использовало триал на ДРУГОМ аккаунте
+#    (один триал на устройство, навсегда). В этом случае expire-заголовок
+#    усекается до момента закрытия — probe #1 всё равно даёт "dead".
+#  * исчерпание трафика: «Пробный трафик закончился» — download>=total в
+#    заголовке, НО expire= остаётся в будущем (заголовок ВРЁТ — тот же
+#    урок, что у chik: никогда не верить 200/заголовку без подтверждения).
 PAROM_EXPIRED_RE = re.compile(
     r"Пробный период (закончен|закончился|истёк|истек)|"
-    r"подписка истекла|срок действия истёк|срок истёк|не активна", re.I)
+    r"Пробный период уже был|второй закрыт|уже получал|"
+    r"подписка истекла|срок действия истёк|срок истёк|не активна|"
+    r"трафик закончился|трафик исчерпан", re.I)
 
 
 def _parom_probe_once(sub_url: str):
-    """Один проход обоих проб: "alive"/"dead" или None (неоднозначно)."""
-    # 1) машиночитаемый сигнал: expire-заголовок для Clash UA
+    """Один проход обоих проб: "alive"/"dead" или None (неоднозначно).
+
+    Заголовок Subscription-Userinfo может врать о состоянии (доказано:
+    у исчерпанного трафика expire= остаётся в будущем), поэтому вердикт
+    "alive" по одному заголовку не принимается — его подтверждает страница.
+    """
+    header_alive = False
+    # 1) машиночитаемый сигнал: Subscription-Userinfo для Clash UA
     try:
         r = httpx.get(sub_url, headers=CLASH_HEADERS, timeout=20.0)
         if r.status_code == 200:
-            m = PAROM_EXPIRE_RE.search(r.headers.get("subscription-userinfo", ""))
-            if m:
-                dt = datetime.fromtimestamp(int(m.group(1)), timezone.utc)
+            ui = r.headers.get("subscription-userinfo", "")
+            fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", ui)}
+            expire = fields.get("expire")
+            if expire is not None:
+                dt = datetime.fromtimestamp(expire, timezone.utc)
                 if dt <= datetime.now(timezone.utc):
                     log.info("key health (parom): подписка истекла %s", dt)
                     return "dead"
-                log.info("key health (parom): активна до %s", dt)
-                return "alive"
+                header_alive = True
+                log.info("key health (parom): expire-заголовок обещает активность до %s", dt)
+            download = fields.get("download", 0)
+            total = fields.get("total", 0)
+            if total and download >= total:
+                log.info("key health (parom): трафик исчерпан (%s/%s байт)", download, total)
+                return "dead"
         elif r.status_code == 404:
             return "dead"
     except Exception as e:
@@ -215,12 +239,17 @@ def _parom_probe_once(sub_url: str):
                 log.info("key health (parom): страница говорит «подписка не найдена»")
                 return "dead"
             if PAROM_EXPIRED_RE.search(r.text):
-                log.info("key health (parom): страница говорит об истечении подписки")
+                log.info("key health (parom): страница говорит о смерти подписки")
                 return "dead"
             if PAROM_ACTIVE_RE.search(r.text):
                 return "alive"
     except Exception as e:
         log.warning("key health (parom): проб страницы не удалась: %s", e)
+
+    # 3) страница не дала вердикта — откатываемся к заголовку
+    if header_alive:
+        log.info("key health (parom): страница неоднозначна, верим expire-заголовку")
+        return "alive"
     return None
 
 
