@@ -3,7 +3,7 @@
   1. health-вердикт текущего ключа (alive / dead / missing / unknown),
   2. при необходимости — новый временный email и новый триал через драйвер
      провайдера ("browser" = Playwright, "api" = чистый HTTP,
-     "parom" = чистый HTTP без email),
+     "parom" = чистый HTTP без email, "nexel" = чистый HTTP email+код),
   3. объединение валидных ключей в subscriptions/<provider>.txt (per-provider,
      base64) и общий subscription.txt (base64-морг из всех ключей).
 
@@ -26,6 +26,7 @@ from temp_mail import get_mail_client, required_env
 from vpn_provider import BrowserDriver
 from gayka_provider import GaykaProvider
 from parom_provider import ParomProvider
+from nexel_provider import NexelProvider
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ DRIVERS = {
     "browser": BrowserDriver,
     "api": GaykaProvider,
     "parom": ParomProvider,
+    "nexel": NexelProvider,
 }
 
 
@@ -182,8 +184,9 @@ def key_verdict(name: str, cfg: dict) -> str:
     if not is_valid_key(url, cfg):
         log.info("%s: ключ неверного формата — обновляем", name)
         return "dead"
-    if cfg.get("driver") == "browser":
-        # Страница статуса панели с data-panel (Chik-Chirik и совместимые)
+    if cfg.get("driver") in ("browser", "nexel"):
+        # Страница статуса панели с data-panel (Chik-Chirik, Nexel
+        # и совместимые с ними панели)
         return evaluate_key_state(fetch_panel_state(url))
     if cfg.get("driver") == "parom":
         # Публичные сигналы самой ссылки-подписки sub.parom.cc

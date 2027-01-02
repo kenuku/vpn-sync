@@ -34,6 +34,12 @@ SUBSCRIPTION_FILE = "subscription.txt"
 #   mail_backend: None отключает этапы временной почты в run_trial.py
 #   (аккаунт создаёт POST /lk/signup — проверено live 2027-01-01).
 #   Опционально: signup_url, trial_url, site_url.
+#
+# driver="nexel" (NexelProvider) — чистый HTTP, вход по email + 6-значному
+# коду (POST /api/auth/email-code → verify-email-code → /api/user/trial →
+# /api/user/subscriptions). Проверено live 2027-01-02.
+#   Опционально: site_url. Здоровье ключа — чиховский data-panel на
+#   странице sub.nexelvpn.ru (fetch_panel_state + evaluate_key_state).
 
 PROVIDERS = {
     "chik_chirik": {
@@ -93,5 +99,23 @@ PROVIDERS = {
         # 200+expire=alive), но 5xx при аварии — неоднозначны → cooldown
         # для вердикта "unknown".
         "refresh_cooldown_hours": 12,
+    },
+    "nexel": {
+        "name": "Nexel VPN",
+        "driver": "nexel",
+        "enabled": True,
+        # Вход (email + 6-значный код) nexel принимает и на guerrilla-доменах,
+        # но триал выдаёт только «популярным» почтовым провайдерам:
+        # POST /api/user/trial → {"error": "trial_email_not_allowed"}
+        # (проверено live 2027-01-02). Поэтому backend — те же реальные
+        # gmail.com-адреса smailpro, что и у gayka; без SMAILPRO_API_KEY
+        # провайдер пропускается.
+        "mail_backend": "smailpro",
+        "site_url": "https://nexelvpn.ru",
+        "valid_hosts": ["sub.nexelvpn.ru"],
+        # Триал: 5 дней / 100 ГБ / 1 устройство, без карты.
+        # Здоровье — чиховский data-panel на странице sub.nexelvpn.ru
+        # (userStatus EXPIRED и т.п.), сигнал надёжен → cooldown для
+        # "unknown" не нужен (как у chik): обновляем при каждом unknown.
     },
 }

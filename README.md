@@ -15,6 +15,7 @@ GitHub Actions bot, который заводит бесплатные trial-п�
 | Chik-Chirik VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/chik_chirik.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/chik_chirik.txt |
 | Gayka VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/gayka.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/gayka.txt |
 | Parom VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/parom.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/parom.txt |
+| Nexel VPN | https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscriptions/nexel.txt | https://raw.githubusercontent.com/kenuku/vpn-sync/main/keys/nexel.txt |
 
 Общий (все провайдеры сразу):
 https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
@@ -34,9 +35,11 @@ https://raw.githubusercontent.com/kenuku/vpn-sync/main/subscription.txt
 - `vpn_provider.py` — browser-драйвер (селекторы из конфига).
 - `gayka_provider.py` — api-драйвер для Gayka VPN.
 - `parom_provider.py` — драйвер без почты для Parom VPN.
-- `key_health.py` — проверка ключей: для Chik-Chirik — страница статуса панели
-  (`data-panel`), для Parom — публичные сигналы ссылки-подписки sub.parom.cc
-  (404 / expire-заголовок), для остальных — слабая проверка доступности URL.
+- `nexel_provider.py` — api-драйвер для Nexel VPN (вход по email + код).
+- `key_health.py` — проверка ключей: для Chik-Chirik и Nexel — страница
+  статуса панели (`data-panel`), для Parom — публичные сигналы ссылки-
+  подписки sub.parom.cc (404 / expire-заголовок), для остальных — слабая
+  проверка доступности URL.
 
 ## Провайдеры и их особенности
 
@@ -91,6 +94,27 @@ Health-check достоверный: Clash-UA получает заголово�
 браузерный UA — публичную страницу статуса; неверный ключ → 404.
 Ничего настраивать не нужно — провайдер включён из коробки.
 
+### Nexel VPN (driver=nexel)
+Вход по email + 6-значному коду (кабинет Next.js):
+`POST /api/auth/email-code` → письмо «NNNNNN — код для входа в NexelVPN» →
+`POST /api/auth/verify-email-code` → сессионная cookie →
+`POST /api/user/trial` (триал: 5 дней, 100 ГБ, 1 устройство, без карты) →
+`GET /api/user/subscriptions` → ссылка-подписка
+`https://sub.nexelvpn.ru/<token>`. Всё проверено живьём 2027-01-02.
+
+**Важно про почту:** nexel принимает домены Guerrilla Mail на этапе ВХОДА,
+но триал выдаёт только «популярным» почтовым провайдерам — на guerrilla-
+адресе `POST /api/user/trial` отвечает `{"error": "trial_email_not_allowed"}`
+(проверено живьём). Поэтому провайдер использует тот же backend smailpro,
+что и Gayka (реальные gmail.com-адреса): нужен API-ключ `SMAILPRO_API_KEY`
+(см. раздел Gayka VPN). Без ключа провайдер пропускается с предупреждением.
+
+Health-check — чиховский: страница подписки (браузерный UA) содержит
+`data-panel` (base64-JSON: `userStatus` EXPIRED / `isActive` / `daysLeft` /
+трафик); истёкший ключ → вердикт «dead» (проверено живьём на истёкшей
+подписке). Неверный ключ → 502 → «unknown», а не «dead» (502 может быть
+и аварией панели).
+
 ## Как добавить провайдера
 
 1. Добавить запись в `PROVIDERS` в `config.py`.
@@ -98,9 +122,11 @@ Health-check достоверный: Clash-UA получает заголово�
    (кнопка триала, признаки активной подписки, host подписки).
 3. Если драйвер `api` — написать модуль с интерфейсом
    `register(email)` / `message_predicate(msg)` / `confirm_from_message(msg)` /
-   `finish() -> sub_url` / `close()` (образец — `gayka_provider.py`) и
-   зарегистрировать его в `DRIVERS` в `run_trial.py`. Если провайдеру не
-   нужна почта — `mail_backend: None` в конфиге и `register(None)` в драйвере
-   (образец — `parom_provider.py`).
+   `finish() -> sub_url` / `close()` (образцы — `gayka_provider.py`,
+   `nexel_provider.py`) и зарегистрировать его в `DRIVERS` в `run_trial.py`.
+   Если провайдеру не нужна почта — `mail_backend: None` в конфиге и
+   `register(None)` в драйвере (образец — `parom_provider.py`). Если у
+   провайдера есть публичная страница статуса с `data-panel` — добавить
+   драйвер в ветку `("browser", "nexel")` в `key_verdict`.
 4. При необходимости — добавить хосты подписки в `valid_hosts`, чтобы
    `is_valid_key` не отбрасывал ключи.
